@@ -3554,6 +3554,7 @@
     let endlessState = { active: false, cx: 0, cy: 0, cz: -20, chunkCount: 0, biome: 0, dist: 0, bestDist: 0, chunks: [], lastSafe: new THREE.Vector3(0, 2.8, 0) };
     let terrainMeshRef = null, waterMeshRef = null;
     let leafInst = null;
+    let leafItems = [];
     let goalGate = null;
 
     // Burst Particle Pool (Confetti, Sparks, Leaves)
@@ -3810,6 +3811,7 @@
             pos: new THREE.Vector3(...sp.pos),
             radius: sp.radius,
             halfY: sp.height * 0.5,
+            half: new THREE.Vector3(sp.radius, sp.height * 0.5, sp.radius),
             spinSpeed: sp.spinSpeed,
             angle: 0,
             mesh: grp
@@ -4131,10 +4133,11 @@
       hideDummy.updateMatrix();
       for (let i = 0; i < 96; i++) {
         leafInst.setMatrixAt(i, hideDummy.matrix);
-        leafItems.push({ pos: new THREE.Vector3(0, -999, 0), baseY: -999, phase: i * 0.7, collected: true, idx: i });
+        leafItems.push({ pos: new THREE.Vector3(0, -999, 0), x: 0, y: -999, z: 0, baseY: -999, phase: i * 0.7, collected: true, idx: i });
       }
       leafInst.instanceMatrix.needsUpdate = true;
       worldGroup.add(leafInst);
+      leaves = leafItems;
       endlessState.leafCursor = 0;
 
       // Starter deck + first 6 streaming chunks
@@ -4217,6 +4220,7 @@
         const lf = leafItems[idx];
         lf.pos.set(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, z0 + (z1 - z0) * t);
         lf.baseY = lf.pos.y;
+        lf.x = lf.pos.x; lf.y = lf.pos.y; lf.z = lf.pos.z;
         lf.collected = false;
         dummy.position.copy(lf.pos);
         dummy.scale.setScalar(1);
@@ -4313,7 +4317,7 @@
         const disc = new THREE.Mesh(new THREE.CylinderGeometry(rad, rad * 0.96, 1.2, 32), createTiledPBRMaterial(style, rad * 2, rad * 2, n));
         disc.receiveShadow = true; grp.add(disc);
         worldGroup.add(grp); chunkNodes.push(grp);
-        stagePieces.push({ type: 'turntable', pos: new THREE.Vector3(es.cx, es.cy - 0.15, es.cz - rad - 0.2), radius: rad, halfY: 0.6, spinSpeed: (n % 2 === 0 ? 0.78 : -0.78), angle: 0, mesh: grp });
+        stagePieces.push({ type: 'turntable', pos: new THREE.Vector3(es.cx, es.cy - 0.15, es.cz - rad - 0.2), radius: rad, halfY: 0.6, half: new THREE.Vector3(rad, 0.6, rad), spinSpeed: (n % 2 === 0 ? 0.78 : -0.78), angle: 0, mesh: grp });
         es.cy -= 0.15; es.cz -= rad * 2 + 0.2;
         const d2 = spawnEndlessDeck(es.cx, es.cy, es.cz - 7, w, 1.2, 14, 0, 0, 0, style);
         chunkNodes.push(d2.grp);
@@ -5493,6 +5497,8 @@
       }
       if (lipSaveCooldown > 0) lipSaveCooldown -= dt;
 
+      const flowDuration = hasPower('flowAura') ? 5.5 : 3.0;
+
       // Speed Boost Pads
       for (let i = 0; i < boosts.length; i++) {
         const bp = boosts[i];
@@ -5510,7 +5516,6 @@
       }
 
       // Collectible Golden Leaves + Leaf Magnet + Flow Streak Multiplier!
-      const flowDuration = hasPower('flowAura') ? 5.5 : 3.0;
       if (comboTimer > 0) {
         comboTimer -= dt;
         if (comboTimer <= 0) {

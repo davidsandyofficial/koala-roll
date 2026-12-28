@@ -1,8 +1,10 @@
 # Koala Roll
 
+![Koala Roll](og-image.jpg)
+
 A hand-painted, mobile-first **3D balance physics game** starring Koda the Koala inside a crystal sphere. Built as a single self-contained HTML file using **Three.js r128** — zero build step required.
 
-**Play Live:** [https://davidsandyofficial.com/koala-roll/](https://www.google.com/search?q=https%3A%2F%2Fdavidsandyofficial.com%2Fkoala-roll%2F)
+**Play Live:** [https://davidsandyofficial.com/koala-roll/](https://davidsandyofficial.com/koala-roll/)
 
 
 
@@ -34,4 +36,6 @@ python3 -m http.server 8000
 
 ## Credits
 
-Created by [David Sandy](https://www.google.com/search?q=https%3A%2F%2Fdavidsandyofficial.com).
+Created by [David Sandy](https://davidsandyofficial.com/).
+
+Backup mirror: [GitHub Pages](https://davidsandyofficial.github.io/koala-roll/).
