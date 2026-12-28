@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>Koala Roll — 3D Browser Physics Game by David Sandy</title>
   <meta name="description" content="Roll Koda the Koala across 30 hand-painted 3D sky-courses and an Endless Voyage mode with 2x Golden Leaf farming, 6 power-ups, and a live 3D customization workshop." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='34' r='28' fill='%23b9c3cc'/%3E%3Ccircle cx='13' cy='20' r='11' fill='%238d99a6'/%3E%3Ccircle cx='51' cy='20' r='11' fill='%238d99a6'/%3E%3Ccircle cx='13' cy='20' r='6' fill='%23f3c6cf'/%3E%3Ccircle cx='51' cy='20' r='6' fill='%23f3c6cf'/%3E%3Ccircle cx='32' cy='36' r='20' fill='%23c9d2da'/%3E%3Ccircle cx='24' cy='33' r='3' fill='%232b2b2b'/%3E%3Ccircle cx='40' cy='33' r='3' fill='%232b2b2b'/%3E%3Cellipse cx='32' cy='42' rx='5.5' ry='7' fill='%233a3a3a'/%3E%3Cpath d='M44 8c6-6 14-4 16-2-2 7-9 10-16 6z' fill='%236fbf4a'/%3E%3C/svg%3E" />
   <link rel="canonical" href="https://davidsandyofficial.com/koala-roll/" />
   <meta property="og:title" content="Koala Roll — 3D Browser Physics Game" />
   <meta property="og:description" content="30 sequentially unlocked 3D sky-courses, Endless Voyage mode, 6 power-ups, and a live 3D Koda customization workshop. Play free in your browser." />
@@ -6762,7 +6763,9 @@
         hero.armL.rotation.x = Math.sin(titleOrbit * 5) * 0.3;
         hero.armR.rotation.x = -Math.sin(titleOrbit * 5) * 0.3;
         contactShadow.visible = false;
-        camera.position.set(sp[0] + Math.sin(titleOrbit * 0.6) * 2.8 + 1.4, sp[1] + 2.4, sp[2] + 6.0);
+        // Narrow portrait screens: keep the title camera straight behind Koda so his bubble stays centered (desktop framing unchanged).
+        const titleCamX = camera.aspect < 1 ? 0 : Math.sin(titleOrbit * 0.6) * 2.8 + 1.4;
+        camera.position.set(sp[0] + titleCamX, sp[1] + 2.4, sp[2] + 6.0);
         camera.lookAt(sp[0], sp[1] + 0.2, sp[2] - 18);
       } else if (phase === 'CUSTOMIZE') {
         titleOrbit += dt * 0.55;
