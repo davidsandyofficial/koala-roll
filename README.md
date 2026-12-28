@@ -1,12 +1,15 @@
 # Koala Roll
 
+**[▶ Play: https://davidsandyofficial.com/koala-roll/](https://davidsandyofficial.com/koala-roll/)**
+
+[![License](https://img.shields.io/github/license/davidsandyofficial/koala-roll)](LICENSE) [![Live demo](https://img.shields.io/badge/demo-play%20live-brightgreen)](https://davidsandyofficial.com/koala-roll/)
+
+Part of [David Sandy Official](https://davidsandyofficial.com/).
+
+A free, hand-painted **3D balance physics browser game** for mobile and desktop starring Koda the Koala inside a crystal sphere. Built as a single self-contained HTML file using **Three.js r128** — zero build step required.
+
+
 ![Koala Roll](og-image.jpg)
-
-A hand-painted, mobile-first **3D balance physics game** starring Koda the Koala inside a crystal sphere. Built as a single self-contained HTML file using **Three.js r128** — zero build step required.
-
-**Play Live:** [https://davidsandyofficial.com/koala-roll/](https://davidsandyofficial.com/koala-roll/)
-
-
 
 ## Features
 
@@ -39,3 +42,12 @@ python3 -m http.server 8000
 Created by [David Sandy](https://davidsandyofficial.com/).
 
 Backup mirror: [GitHub Pages](https://davidsandyofficial.github.io/koala-roll/).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+## More from David Sandy
+
+- [All free browser games and tools](https://davidsandyofficial.com/app/)
+- [David Sandy Official](https://davidsandyofficial.com/)
