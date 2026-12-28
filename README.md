@@ -43,6 +43,14 @@ Created by [David Sandy](https://davidsandyofficial.com/).
 
 Backup mirror: [GitHub Pages](https://davidsandyofficial.github.io/koala-roll/).
 
+## Attribution & Embedding
+
+If you host, fork, or embed this game, please keep the visible attribution link to the original live page on my site. When you embed it in an iframe, add this credit below the iframe:
+
+```html
+<p><a href="https://davidsandyofficial.com/koala-roll/">Koala Roll</a> by David Sandy, originally published on <a href="https://davidsandyofficial.com/">davidsandyofficial.com</a>.</p>
+```
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
