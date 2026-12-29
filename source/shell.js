@@ -400,6 +400,9 @@ try {
   film.addEventListener('click', filmRun);
   globalThis.koalaRoll = api;
   requestAnimationFrame(words);
+  // A new device's graphics driver can need some seconds the first time.
+  const slow = setTimeout(() => { loading.querySelector('p').textContent = 'Still packing snacks. Only the first visit takes this long'; }, 5000);
+  await api.ready.finally(() => clearTimeout(slow));
   loading.classList.add('gone');
   setTimeout(() => loading.remove(), 700);
 } catch (e) {

@@ -8202,16 +8202,16 @@ const { GULLIES } = $land_js;
 /** What the translated functions need: noise, erosion, roads and surveys, as in land.js and maths.js. */
 const LAND_MATHS = `
 const float PI_ = 3.14159265358979;
-uint hash3_(ivec3 p) {
-  uint h = (uint(p.x) * 0x27d4eb2du) ^ (uint(p.y) * 0x165667b1u) ^ (uint(p.z) * 0x1b873593u);
-  h = (h ^ (h >> 15u)) * 0x2c1b3c6du; h = (h ^ (h >> 12u)) * 0x297a2d39u; return h ^ (h >> 15u); }
-float slope_(uint h, vec3 p) {
-  uint c = h & 15u; float u = c < 8u ? p.x : p.y; float v = c < 4u ? p.y : (c == 12u || c == 14u) ? p.x : p.z;
-  return ((c & 1u) == 0u ? u : -u) + ((c & 2u) == 0u ? v : -v); }
+uniform int uOne; // always 1. A loop that counts to 3 * uOne can't be written out three times over: see heightCode
 vec3 fade_(vec3 t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
+// Four corners at once, which drivers get ready several times faster than one by one.
 float flat_(ivec3 i, vec3 a, vec2 f) {
-  return mix(mix(slope_(hash3_(i), a), slope_(hash3_(i + ivec3(1, 0, 0)), a - vec3(1, 0, 0)), f.x),
-             mix(slope_(hash3_(i + ivec3(0, 1, 0)), a - vec3(0, 1, 0)), slope_(hash3_(i + ivec3(1, 1, 0)), a - vec3(1, 1, 0)), f.x), f.y); }
+  uvec4 h = (uvec4(i.x, i.x + 1, i.x, i.x + 1) * 0x27d4eb2du) ^ (uvec4(i.y, i.y, i.y + 1, i.y + 1) * 0x165667b1u) ^ (uvec4(i.z) * 0x1b873593u);
+  h = (h ^ (h >> 15u)) * 0x2c1b3c6du; h = (h ^ (h >> 12u)) * 0x297a2d39u; h = (h ^ (h >> 15u)) & 15u;
+  vec4 x = vec4(a.x, a.x - 1.0, a.x, a.x - 1.0), y = vec4(a.y, a.y, a.y - 1.0, a.y - 1.0), z = vec4(a.z);
+  vec4 u = mix(y, x, vec4(lessThan(h, uvec4(8u)))), v = mix(mix(z, x, vec4(equal(h & 13u, uvec4(12u)))), y, vec4(lessThan(h, uvec4(4u))));
+  vec4 g = u * (1.0 - 2.0 * vec4(h & 1u)) + v * (1.0 - vec4(h & 2u));
+  return mix(mix(g.x, g.y, f.x), mix(g.z, g.w, f.x), f.y); }
 float noise_(float x, float y, float z) {
   vec3 p = vec3(x, y, z); vec3 q = floor(p); ivec3 i = ivec3(q); vec3 a = p - q; vec3 f = fade_(a);
   return mix(flat_(i, a, f.xy), flat_(i + ivec3(0, 0, 1), a - vec3(0, 0, 1), f.xy), f.z); }
@@ -8337,14 +8337,19 @@ float survey${i}_(float x, float z) {
   return h; }`).join('\n')}
 ${land.text}
 float height_(vec2 p) { return ${strip(height)}(p.x, p.y); }
+// Windows writes short loops and every call out in full, and then takes minutes over the result. So the land is
+// asked for in one place only, inside loops whose length it can't foresee.
 float eroded_(vec2 p, float finest) {
-  float h = height_(p); ${depth > 0 ? `
-  vec2 g = vec2(height_(p + vec2(6, 0)) - h, height_(p + vec2(0, 6)) - h) / 6.0; float a = ${f(depth)}; float f = 1.0 / ${f(depth * 5.5)};
-  for (int k = 0; k < ${GULLIES}; k++) {
+  ${depth > 0 ? `float h = 0.0; vec2 g = vec2(0);
+  for (int k = 0; k < 3 * uOne; k++) {
+    float q = height_(p + vec2(k == 1 ? 6.0 : 0.0, k == 2 ? 6.0 : 0.0));
+    if (k == 0) h = q; else if (k == 1) g.x = q - h; else g.y = q - h; }
+  g /= 6.0; float a = ${f(depth)}; float f = 1.0 / ${f(depth * 5.5)};
+  for (int k = 0; k < ${GULLIES} * uOne; k++) {
     if (f * finest > 0.45) break; // finer than this picture of the land can show
     float l = length(g) + 1e-6; float m = l * l / (l * l + 0.09); float e = a * m * m * m; if (e < 0.004) break;
     vec2 s = vec2(-g.y, g.x) / l; vec2 c = gullies_(p * f + float(k) * vec2(5.13, 9.71), s);
-    h += e * (c.x - 0.3); g -= e * c.y * 3.77 * f * s; a *= 0.48; f *= 1.97; }` : ''}
+    h += e * (c.x - 0.3); g -= e * c.y * 3.77 * f * s; a *= 0.48; f *= 1.97; }` : 'float h = height_(p);'}
   return h; }
 ${route ? `vec2 road_(vec2 p) { vec2 c = ${strip(route)}(p.y); float s = (${strip(route)}(p.y + 4.0).x - ${strip(route)}(p.y - 4.0).x) / 8.0; return vec2((p.x - c.x) / sqrt(1.0 + s * s), c.y); }
 float land_(vec2 p, float finest) {
@@ -8603,6 +8608,7 @@ function createVista(gl, kit, shape, level, surveyOf) {
   function drawRaw(k, ...box) {
     kit.use(`${id}raw`);
     gl.bindFramebuffer(G.FRAMEBUFFER, rawTo[k]);
+    kit.set('uOne', 1);
     kit.set('uTexel', texel(k));
     surveys.forEach((s, i) => {
       kit.bind(`uSurvey${i}`, s.t);
@@ -8645,6 +8651,7 @@ function createVista(gl, kit, shape, level, surveyOf) {
 
   return {
     shape,
+    programs: [`${id}raw`, `${id}look`],
     /** Where the drawing is measured from, in metres across the land. */
     get base() {
       return base;
@@ -11162,15 +11169,20 @@ const SHEET = 8; // tiles along the picture that they are worked out in
 const VIEWS = 8; // directions each far-away tree is painted from
 const EACH = 8; // numbers for each thing standing somewhere
 
-const PLACE = (shape, name) => `#version 300 es
+/** Works out where things stand. All the spreads of a game share one program, because each takes long to get ready. */
+const PLACE = (shape, names) => `#version 300 es
 precision highp float;
 precision highp int;
 uniform ivec2 uFrom, uAt;
 uniform float uGap, uSeed, uWet; // uWet: how high the water stands
 uniform vec4 uRule; // least upright ground, metres kept from the road, snow line, is it green?
 uniform vec2 uSizes;
+uniform int uWhich; // which of the game's functions says how full a place is
 out vec4 color;
 ${heightCode({ names: shape.names, depth: shape.depth, width: shape.width }, { surveys: shape.source.surveys, text: shape.source.text })}
+float fill_(vec2 p) {
+${names.map((n, i) => `  if (uWhich == ${i}) return f_${n}(p.x, p.y);\n`).join('')}  return 1.0;
+}
 void main() {
   ivec2 c = ivec2(gl_FragCoord.xy) - uAt + uFrom;
   uint h = hash2_(c + ivec2(int(uSeed)));
@@ -11178,12 +11190,16 @@ void main() {
   vec2 p = (vec2(c) + 0.5 + (vec2(float(h & 0xffffu), float(h >> 16u)) / 65535.0 - 0.5) * 0.86) * uGap;
   float pick = float(g & 0xffffu) / 65535.0, other = float(g >> 16u) / 65535.0;
   color = vec4(0.0);
-  if (pick >= ${name ? `f_${name}(p.x, p.y)` : '1.0'}) return;
+  if (pick >= fill_(p)) return;
   float near_ = abs(road_(p).x) - ${(shape.width / 2).toFixed(3)};
   if (near_ < uRule.y) return;
-  float e = 0.5, y = land_(p, 0.25);
-  if (uRule.w > 0.5 && y < uWet + 0.25) return;
-  vec2 slope = vec2(land_(p + vec2(e, 0.0), 0.25) - y, land_(p + vec2(0.0, e), 0.25) - y) / e;
+  float y = 0.0; vec2 slope = vec2(0.0); bool dry = true;
+  for (int k = 0; k < 3 * uOne; k++) {
+    float q = land_(p + vec2(k == 1 ? 0.5 : 0.0, k == 2 ? 0.5 : 0.0), 0.25);
+    if (k == 0) { y = q; dry = uRule.w < 0.5 || y >= uWet + 0.25; if (!dry) break; }
+    else if (k == 1) slope.x = (q - y) / 0.5; else slope.y = (q - y) / 0.5;
+  }
+  if (!dry) return;
   if (1.0 / sqrt(1.0 + dot(slope, slope)) < uRule.x + (other - 0.5) * 0.08) return;
   float size = mix(uSizes.x, uSizes.y, other * other);
   if (uRule.w > 0.5) { float cold = (y - uRule.z + 330.0) / 260.0 + (pick - 0.5) * 0.8; if (cold > 1.0) return; size *= 1.0 - 0.55 * clamp(cold, 0.0, 1.0); }
@@ -11202,6 +11218,9 @@ function createScatter(gl, kit, shape, { tier, linear }) {
   const kinds = new Map(); // meshes for each kind of thing
   const spreads = new Map(); // one for each scatter() in the game
   let leaves = null;
+  let wheres = []; // the game's functions that say how full a place is, in the order they turned up
+  const placing = () => `${id}/${wheres.length}`;
+  kit.define(placing(), [FULL, PLACE(shape, wheres)]);
 
   // --- meshes -------------------------------------------------------------------------------------
 
@@ -11246,6 +11265,16 @@ function createScatter(gl, kit, shape, { tier, linear }) {
     gl.texSubImage2D(G.TEXTURE_2D, 0, 0, 0, w, h, G.RGBA, G.UNSIGNED_BYTE, data);
     gl.generateMipmap(G.TEXTURE_2D);
     return leaves;
+  }
+
+  /** The game's function that says how full a place is, which the program that places things must know. */
+  function whereOf(s) {
+    const where = s.where?.name.replace(/^f\$/, '') ?? null;
+    if (where && !wheres.includes(where)) {
+      wheres = [...wheres, where];
+      kit.define(placing(), [FULL, PLACE(shape, wheres)]);
+    }
+    return where;
   }
 
   /** A kind of plant. Each colour of it has its own far-away pictures, but shares its meshes. */
@@ -11332,10 +11361,9 @@ function createScatter(gl, kit, shape, { tier, linear }) {
     if (!q) {
       const kind = kindFor(s.kind, s.color);
       const gap = Math.max(s.kind === 'tussock' ? 0.5 : 0.8, s.spacing);
-      const program = `${id}/${s.where?.name ?? 'all'}`;
-      kit.define(program, [FULL, PLACE(shape, s.where?.name.replace(/^f\$/, '') ?? '')]);
+      const where = whereOf(s);
       const lods = kind.meshes[0].length + (kind.plan.far ? 1 : 0);
-      q = { kind, gap, program, seed: 17 + i * 101, tiles: new Map(), reach: kind.plan.reach * share * (kind.plan.far ? 1 : Math.min(1.6, Math.max(1, gap / 1.2))), lists: kind.meshes.map(() => Array.from({ length: lods }, lively)), snowline };
+      q = { kind, gap, where, seed: 17 + i * 101, tiles: new Map(), reach: kind.plan.reach * share * (kind.plan.far ? 1 : Math.min(1.6, Math.max(1, gap / 1.2))), lists: kind.meshes.map(() => Array.from({ length: lods }, lively)), snowline };
       spreads.set(key, q);
     }
     q.color = s.color;
@@ -11345,7 +11373,7 @@ function createScatter(gl, kit, shape, { tier, linear }) {
 
   /** Finds tiles that are near enough to need, and asks for the closest few that are missing. */
   function ask(eye, base, vistaKit) {
-    if (asked) return;
+    if (asked || !kit.ready(placing())) return;
     const missing = [];
     for (const q of spreads.values()) {
       const across = q.gap * SIDE;
@@ -11382,8 +11410,10 @@ function createScatter(gl, kit, shape, { tier, linear }) {
     batch.forEach(({ q, i, j }, n) => {
       const at = [(n % SHEET) * SIDE, Math.floor(n / SHEET) * SIDE];
       const { plan } = q.kind;
-      kit.use(q.program);
+      kit.use(placing());
       vistaKit();
+      kit.set('uOne', 1);
+      kit.set('uWhich', q.where ? wheres.indexOf(q.where) : -1);
       kit.set('uAt', at);
       kit.set('uFrom', [i * SIDE, j * SIDE]);
       kit.set('uGap', q.gap);
@@ -11574,6 +11604,11 @@ function createScatter(gl, kit, shape, { tier, linear }) {
 
   return {
     shape,
+    /** The programs that these things are placed and drawn with. */
+    programs(list) {
+      for (const s of list) if (PLANTS[s.kind]) whereOf(s);
+      return [placing(), 'plant', 'plantPrepass', 'plantShadow', 'plantPaint', 'far', 'farPrepass', 'farShadow'];
+    },
     update(list, eye, base, planes, snowline, water, vistaKit) {
       wet = water;
       for (const q of spreads.values()) q.used = false;
@@ -11703,9 +11738,10 @@ const halton = (i, b) => {
 
 /**
  * @param {HTMLCanvasElement} canvas
- * @param {{ find: (name: string) => object, models?: Map, quality?: string }} options
+ * @param {{ find: (name: string) => object, models?: Map, quality?: string, patient?: boolean }} options patient: leave
+ *   out rain, glass and the like for the moment they take to get ready, instead of holding up the page
  */
-function createRenderer(canvas, { find, models = new Map(), quality = 'medium' }) {
+function createRenderer(canvas, { find, models = new Map(), quality = 'medium', patient = false }) {
   const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false, powerPreference: 'high-performance', preserveDrawingBuffer: false });
   if (!gl) throw new Error('This browser has no WebGL 2, which 3D games need.');
   const wide = gl.getExtension('EXT_color_buffer_float');
@@ -11723,7 +11759,10 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium' }
   let unitNext = 0;
   const extra = new Map();
   let vista = null; // endless land, when the game has some
-  function use(plain) {
+  // Getting a program ready can take a graphics driver seconds. Most can do it on the side, several at once, if
+  // nobody asks about the result too early, so programs are started long before they are used.
+  const aside = gl.getExtension('KHR_parallel_shader_compile');
+  function begin(plain) {
     const name = vista && NEAR_LAND.has(plain) ? `${plain} by land` : plain;
     let p = programs.get(name);
     if (!p) {
@@ -11738,17 +11777,30 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium' }
         gl.deleteShader(s);
       }
       gl.linkProgram(id);
+      programs.set(name, (p = { name, id, at: null }));
+    }
+    return p;
+  }
+  /** Starts a program, and says whether it can be used without waiting. */
+  function done(plain) {
+    const p = begin(plain);
+    return Boolean(p.at) || !aside || gl.isContextLost() || gl.getProgramParameter(p.id, aside.COMPLETION_STATUS_KHR);
+  }
+  const ready = (plain) => !patient || done(plain);
+  function use(plain) {
+    const p = begin(plain);
+    if (!p.at) {
+      const { id, name } = p;
       if (!gl.getProgramParameter(id, G.LINK_STATUS) && !gl.isContextLost()) {
         const logs = gl.getAttachedShaders(id).map((s) => gl.getShaderInfoLog(s)).join('');
         throw new Error(`the graphics program "${name}" did not build: ${logs || gl.getProgramInfoLog(id)}`);
       }
-      const at = new Map();
+      const at = (p.at = new Map());
       const n = gl.getProgramParameter(id, G.ACTIVE_UNIFORMS);
       for (let i = 0; i < n; i++) {
         const u = gl.getActiveUniform(id, i);
         at.set(u.name.replace('[0]', ''), { at: gl.getUniformLocation(id, u.name), type: u.type });
       }
-      programs.set(name, (p = { id, at }));
     }
     gl.useProgram(p.id);
     using = p;
@@ -12588,13 +12640,20 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium' }
   let landBody = null;
   let grove = null; // what is scattered over the land
   let ground = [0, 0, 0]; // where the drawing's own zero is
-  function settle(scene, eye, aim) {
+  /** Finds the endless land of a scene, and gets it and what grows there ready to be drawn. */
+  function groundFor(scene) {
     landBody = scene.bodies.find((b) => b.shape.kind === 'landscape') ?? null;
     if (vista && vista.shape !== landBody?.shape) {
       vista.remove();
       grove?.remove();
       vista = grove = null;
     }
+    if (!landBody) return;
+    vista ??= createVista(gl, kit, landBody.shape, level.vista, surveyOf);
+    if (scene.scatter.length) grove ??= createScatter(gl, kit, landBody.shape, { tier: level.tier, linear });
+  }
+  function settle(scene, eye, aim) {
+    groundFor(scene);
     if (!landBody) {
       deep = DEEP;
       if (ground.some((v) => v)) rebased([-ground[0], -ground[1], -ground[2]]);
@@ -12602,7 +12661,6 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium' }
       return [scene, eye, aim];
     }
     deep = DEEP_LAND;
-    vista ??= createVista(gl, kit, landBody.shape, level.vista, surveyOf);
     const { position: p } = landBody;
     vista.rebase([eye[0] - p[0], 0, eye[2] - p[2]]);
     const next = [vista.base[0] + p[0], p[1], vista.base[1] + p[2]];
@@ -12620,11 +12678,32 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium' }
     for (const m of was.values()) [m[3], m[7], m[11]] = [m[3] - by[0], m[7] - by[1], m[11] - by[2]];
     for (const p of [...puffs, ...flashes, ...(bolt ? [bolt] : [])]) p.at = sub(p.at, by);
   }
-  const kit = { define: (name, sources) => extra.set(name, sources), use, set, bind, texture, triangle, target, holding, mark: (n) => (n === undefined ? unitNext : (unitNext = n)) };
+  const kit = { define: (name, sources) => extra.set(name, sources), ready, use, set, bind, texture, triangle, target, holding, mark: (n) => (n === undefined ? unitNext : (unitNext = n)) };
+
+  let shown = null; // the land in the last picture, or 'none'
+  /**
+   * Starts getting ready everything that a scene is drawn with, side by side, and says whether render() can draw it now
+   * without holding up the page. Ask again a moment later when it can't.
+   */
+  function prepare(scene) {
+    if (gl.isContextLost()) return true;
+    groundFor(scene);
+    if (shown === (vista ?? 'none')) return true;
+    const lawn = grassPatch(scene);
+    const need = [
+      ...(vista ? [...vista.programs, ...(grove?.programs(scene.scatter) ?? []), 'land', 'landPrepass', 'surround', 'cloudShade'] : []),
+      ...(scene.water ? ['water'] : []), ...(lawn ? ['grass', 'grassPrepass'] : []), ...(scene.bodies.some((b) => b.material && look(b.material).glass) ? ['glass'] : []),
+      'forward', 'prepass', 'shadow', 'dome', 'prefilter', 'sky', 'shade', 'shadeBlur', 'smooth', 'bloomDown', 'meter', 'bloomUp', ...(level.focus ? ['focus'] : []), 'develop',
+    ];
+    const waiting = need.filter((name) => !done(name));
+    for (const name of ['puffs', 'rain', 'bolt', 'glass', 'water']) begin(name); // these may turn up at any moment
+    return waiting.length === 0;
+  }
 
   function render(whole, { eye: eyeAt, target: aimAt }, seconds = 1 / 60) {
     if (gl.isContextLost()) return;
     const [scene, eye, aim] = settle(whole, eyeAt, aimAt);
+    shown = vista ?? 'none';
     const [cw, ch] = [canvas.width, canvas.height];
     const w = Math.max(16, Math.round(cw * scale));
     const h = Math.max(16, Math.round(ch * scale));
@@ -12662,7 +12741,6 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium' }
     if (vista) {
       vista.update(eye, light.direction);
       vista.select(eye, sidesOf(steady));
-      if (scene.scatter.length && !grove) grove = createScatter(gl, kit, landBody.shape, { tier: level.tier, linear });
       reflectHills(eye, scene);
       grove?.update(scene.scatter, eye, vista.base, sidesOf(steady), landBody.extra.snowline, scene.water ? scene.water.level : -1e6, vista.shareSurveys);
     }
@@ -12769,7 +12847,7 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium' }
         set('uFacing', [0, 0, 0]);
       });
     }
-    const lawn = grassPatch(scene);
+    const lawn = ready('grass') && ready('grassPrepass') && grassPatch(scene);
     if (lawn) {
       gl.disable(G.CULL_FACE);
       use('grassPrepass');
@@ -12892,7 +12970,7 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium' }
       drawGrass();
       gl.enable(G.CULL_FACE);
     }
-    const glassy = groups.some((g) => g.mesh.parts.some((p) => isGlass(g, p)));
+    const glassy = groups.some((g) => g.mesh.parts.some((p) => isGlass(g, p))) && ready('glass');
     if (glassy || scene.water) {
       gl.bindFramebuffer(G.READ_FRAMEBUFFER, s.lightTo);
       gl.bindFramebuffer(G.DRAW_FRAMEBUFFER, s.behindTo);
@@ -12905,7 +12983,7 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium' }
     }
     gl.enable(G.BLEND);
     gl.blendFunc(G.ONE, G.ZERO);
-    if (scene.water) drawWater(scene, lit, s);
+    if (scene.water && ready('water')) drawWater(scene, lit, s);
     if (glassy) {
       gl.depthMask(true);
       use('glass');
@@ -12920,9 +12998,9 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium' }
       }, (g, part) => !g.cloth && isGlass(g, part));
       gl.depthMask(false);
     }
-    if (puffs.length) drawPuffs(scene, lit, eye, looking);
-    if (bolt && flash[0] + flash[1] > 0) drawBolt(view, eye, s);
-    if (scene.rain > 0.01 || scene.snow > 0.01) drawRain(scene, view, eye, S, sheltered, s);
+    if (puffs.length && ready('puffs')) drawPuffs(scene, lit, eye, looking);
+    if (bolt && flash[0] + flash[1] > 0 && ready('bolt')) drawBolt(view, eye, s);
+    if ((scene.rain > 0.01 || scene.snow > 0.01) && ready('rain')) drawRain(scene, view, eye, S, sheltered, s);
     gl.disable(G.BLEND);
     gl.disable(G.DEPTH_TEST);
     gl.disable(G.CULL_FACE);
@@ -13134,6 +13212,7 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium' }
   }
 
   return {
+    prepare,
     render,
     strike,
     burst,
@@ -13303,6 +13382,7 @@ function createSet(program, { models, find, width, height, quality = 'high', tit
     /** Lets far land load and the eye of the camera get used to the light. */
     async settle(sim) {
       if (!solid) return;
+      while (!renderer.prepare(sim.scene(me))) await new Promise((next) => setTimeout(next, 40));
       for (let i = 0; i < 40; i++) {
         shoot(sim, 1 / 30);
         await new Promise((next) => setTimeout(next, 0));
@@ -14879,7 +14959,7 @@ const STYLE = `
 .koala canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .koala :focus-visible { outline: 3px solid #ffd166; outline-offset: 2px; }
 .koala [hidden] { display: none !important; }
-.k-bare > .k-words, .k-bare > .k-top, .k-bare > .k-pad, .k-bare > .k-keys { display: none !important; }
+.k-bare > .k-words, .k-bare > .k-top, .k-bare > .k-pad, .k-bare > .k-keys, .k-bare > .k-wait { display: none !important; }
 .k-words { position: absolute; inset: 0; pointer-events: none; padding: max(12px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); text-shadow: 0 1px 2px rgb(0 0 0 / .75), 0 0 14px rgb(0 0 0 / .45); }
 .k-stats { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; max-width: 62%; }
 .k-stat { display: flex; gap: 8px; align-items: baseline; }
@@ -14991,7 +15071,7 @@ const keyName = (code = '') => ({ Space: 'space', ShiftLeft: 'shift', ArrowLeft:
  * @param {object} [options.start] what the names in the game's `keep` start as, such as { level: 3 }
  * @param {() => object} [options.inputs] gives what is held down now, such as { move: [0, 1], jump: true }
  * @param {(sim: object) => void} [options.ticked] called after every tick, to read the game with sim.read('score')
- * @returns {object} with restart(values), play(sound, volume, pitch), film(options), sound, paused, sim and stop()
+ * @returns {object} with ready, restart(values), play(sound, volume, pitch), film(options), sound, paused, sim and stop()
  */
 function playGame(home, program, { models, loadFile, connect, seed, quality, quiet = false, links = [], bare = false, start = null, inputs = null, ticked = null } = {}) {
   const solid = program.bodyGroups.length > 0 || program.view !== null;
@@ -15013,7 +15093,8 @@ function playGame(home, program, { models, loadFile, connect, seed, quality, qui
   const pad = el('div', { className: 'k-pad', hidden: true }, el('i'));
   const keys = el('div', { className: 'k-keys' });
   const sheet = el('div', { className: 'k-sheet', hidden: true });
-  root.append(canvas, words, tags, pad, keys, top, sheet);
+  const wait = el('div', { className: 'k-load k-wait', hidden: true }, el('p', { textContent: 'Getting the picture ready', role: 'status' }));
+  root.append(canvas, words, tags, wait, pad, keys, top, sheet);
   home.replaceChildren(root);
 
   const find = materialFinder(program);
@@ -15033,6 +15114,9 @@ function playGame(home, program, { models, loadFile, connect, seed, quality, qui
   let now = null;
   let owed = 0;
   let last = 0;
+  let seen = !solid; // the picture is ready, so the game can go on
+  let tellReady = null;
+  const ready = new Promise((done) => (tellReady = done));
   let watch = null; // set while a replay or another page drives the game
 
   // --- quality ---------------------------------------------------------------------------------
@@ -15044,16 +15128,18 @@ function playGame(home, program, { models, loadFile, connect, seed, quality, qui
     canvas.replaceWith(fresh);
     canvas = fresh;
     renderer?.gl.getExtension('WEBGL_lose_context')?.loseContext();
-    renderer = createRenderer(canvas, { find, models, quality: name });
+    renderer = createRenderer(canvas, { find, models, quality: name, patient: true });
+    seen = false;
     canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
       setTimeout(() => !stopped && canvas.isConnected && openRenderer(pickQuality()), 400);
     });
-    pace = { sum: 0, n: 0, calm: 0 };
+    pace = { sum: 0, n: 0, calm: 0, first: 30 };
   }
-  let pace = { sum: 0, n: 0, calm: 0 };
+  let pace = { sum: 0, n: 0, calm: 0, first: 30 };
   function keepPace(ms) {
     if (settings.quality !== 'auto' || document.hidden) return;
+    if (pace.first-- > 0) return; // the first pictures are slow on any device
     pace.sum += Math.min(200, ms);
     if (++pace.n < 45) return;
     const mean = pace.sum / pace.n;
@@ -15380,7 +15466,7 @@ function playGame(home, program, { models, loadFile, connect, seed, quality, qui
     last = t;
     const dt = Math.min(0.25, gap / 1000);
     const tick = 1 / program.rate;
-    const running = !trouble && (!paused || match) && (sheet.hidden || match);
+    const running = (seen || match) && !trouble && (!paused || match) && (sheet.hidden || match);
     if (watch) watch(dt);
     else if (running) {
       owed = Math.min(owed + dt, match ? 0.25 : 0.1);
@@ -15404,8 +15490,13 @@ function playGame(home, program, { models, loadFile, connect, seed, quality, qui
       }
     }
     if (sim.tick % 30 === 0) remember();
-    draw(dt, running);
-    if (solid && running) keepPace(gap);
+    try {
+      draw(dt, running);
+    } catch (e) {
+      tellReady(Promise.reject(e));
+      throw e;
+    }
+    if (solid && seen && running) keepPace(gap);
   }
 
   function draw(dt, running) {
@@ -15416,14 +15507,21 @@ function playGame(home, program, { models, loadFile, connect, seed, quality, qui
     if (!solid) {
       sim.draw(createSurface(canvas.getContext('2d'), w, h), me);
       showWords(null);
+      tellReady();
       return;
     }
     now ??= sim.scene(me);
     const scene = running && !watch ? blend(before, now, Math.min(1, owed * program.rate)) : now;
+    if (!seen) {
+      seen = renderer.prepare(scene);
+      wait.hidden = seen;
+      if (!seen) return;
+    }
     operator.follow(scene, dt, sim, orbit);
     renderer.render(scene, operator.view(performance.now() / 1000, calm), dt);
     audio.frame(scene, operator.eye, operator.forward, dt, sim.state.world);
     showWords(scene);
+    tellReady();
   }
 
   // --- menus ------------------------------------------------------------------------------------------------
@@ -15618,6 +15716,8 @@ function playGame(home, program, { models, loadFile, connect, seed, quality, qui
 
   return {
     root,
+    /** Settles once the first picture shows. Getting it ready can take a new device some seconds. */
+    ready,
     /** Starts again, with other values for `keep` if you give some. */
     restart,
     canFilm: canFilm(),
@@ -17732,6 +17832,9 @@ try {
   film.addEventListener('click', filmRun);
   globalThis.koalaRoll = api;
   requestAnimationFrame(words);
+  // A new device's graphics driver can need some seconds the first time.
+  const slow = setTimeout(() => { loading.querySelector('p').textContent = 'Still packing snacks. Only the first visit takes this long'; }, 5000);
+  await api.ready.finally(() => clearTimeout(slow));
   loading.classList.add('gone');
   setTimeout(() => loading.remove(), 700);
 } catch (e) {
