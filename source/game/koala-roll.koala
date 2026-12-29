@@ -1,0 +1,977 @@
+// Koala Roll: Koda the koala rolls down thirty runs in a glass ball. All of it is one long valley, from
+// the snow through the sea stacks to the red hills. The runs themselves are rows in the .csv files.
+game "Koala Roll" ship
+rate 60 Hz
+input { move: stick, jump, slow, dash, begin_ }
+
+const R = 0.9 m
+const PULL = 31.5 m/s^2     // the ball falls faster than the world does, as in every good marble game
+const TIP = 0.45 rad        // how far a full push of the stick tips the world
+const TOP = 38 m/s
+const HOP = 12.2 m/s
+const SLAM = 22 m/s
+const ENDLESS = 30          // the level that never ends
+const LAP = 816.1139 m      // after which its pieces come round again
+
+enum Kind { Box, Ferry, Seesaw, Table }
+enum Phase { Waiting, Ready, Rolling, Falling, Home, Over }
+enum Why { Fell, Late }
+enum Orb { None, Magnet, Cloud, Glide, Halo }
+
+table Level = "levels.csv" {
+  chapter: num; piece: num; pieces: num; x0: m; z0: m; y0: m; gx: m; gy: m; gz: m; par: s; limit: s; fall: m
+  leaf_at: num; leafs: num; bumper_at: num; bumpers: num; bell_at: num; bells: num; boost_at: num; boosts: num
+  updraft_at: num; updrafts: num; lotus_at: num; lotuss: num; gate_at: num; gates: num; check_at: num; checks: num
+  lantern_at: num; lanterns: num; pane_at: num; panes: num; orb_at: num; orbs: num
+  rain: num; snow: num; cloud: num; sun_high: deg; sun_way: deg; wind: m/s; haze: num
+}
+table Piece = "pieces.csv" { kind: Kind; x: m; y: m; z: m; w: m; h: m; d: m; yaw: rad; pitch: rad; roll: rad; across: m; along: m; pace: 1/s; tip: rad }
+table Thing = "things.csv" { x: m; y: m; z: m; a: num; b: num; c: num; d: num; e: num }
+table Ghost = "ghost.csv" { t: s; x: m; y: m; z: m }   // the best run so far, ten places a second
+table Look = "looks.csv" { fur: color; scarf: color; ball: color; seam: color; trail1: color; trail2: color; trail3: color }
+
+material Bubble { like = glass; friction = 0; bounce = 0.04; stiffness = 1 MPa; rolling = 0 }
+material Neon { like = plastic; color = "#37c9ff"; glow = 700 }
+material Firefly { like = wax; color = "#ffd76a"; glow = 2600 }
+material Turf { like = grass; color = "#6f7a44" }
+material Cliff { like = rock; color = "#9a9287" }
+material Bamboo { like = pine; color = "#c9a45c" }
+material Larch { like = oak; color = "#a88d6c" }
+material Coral { like = marble; color = "#d8d2c2" }
+material Lacquer { like = walnut; color = "#7a4a30" }
+
+// --- the valley ----------------------------------------------------------------------------------------
+// Three lands, one after the other: 1 where each of them is, 0 where it isn't. The endless run has a valley
+// of its own, nine kilometres to the east, where the lands take turns every 600 metres.
+const EAST = 4500 m
+fn over(x: m) -> m { return if x > EAST then x - 9000 m else x }
+fn round_(z: m) -> num { return mod(-z / 1800 m, 1) * 3 }
+fn snowy(x: m, z: m) -> num { return if x > EAST then ease(clamp(max(1.1 - round_(z), round_(z) - 2.9) * 5, 0, 1)) else ease(clamp((z + 3330 m) / 300 m + 0.5, 0, 1)) }
+fn autumn(x: m, z: m) -> num { return if x > EAST then ease(clamp((min(round_(z) - 1.9, 3.1 - round_(z))) * 5, 0, 1)) * (1 - snowy(x, z)) else ease(clamp((-(6700 m) - z) / 300 m + 0.5, 0, 1)) }
+fn middle(z: m) -> m { return 5 m * noise(z / 320 m, 1.3) }
+fn alps(x: m, z: m) -> m {
+  let d = max(0 m, abs(over(x) - middle(z)) - 56 m - 24 m * noise(x / 160 m, z / 160 m, 6.1))
+  let rise = ease(clamp(d / 1500 m, 0, 1))
+  let crest = 0.6 * ridges(x / 1500 m, z / 1500 m) + 0.34 * ridges(x / 640 m + 4, z / 640 m) + 0.1
+  return -(9 m) + 15 m * ease(clamp(d / 90 m, 0, 1)) + 0.09 * d + rise * (190 m + 1250 m * crest)
+}
+fn stacks(x: m, z: m) -> m {
+  let off = abs(over(x) - middle(z))
+  let clear_ = ease(clamp((off - 40 m) / 22 m, 0, 1))
+  let near = noise(x / 96 m, z / 96 m, 4.7) + 0.22 * noise(x / 30 m, z / 30 m, 2)
+  let far_ = noise(x / 230 m, z / 230 m, 8.8)
+  let one = clamp((near - 0.27) * 9, 0, 1) * (44 m + 40 m * noise(x / 210 m, z / 210 m, 6) + 14 m * noise(x / 26 m, z / 26 m))
+  let two = clamp((far_ - 0.3) * 9, 0, 1) * (110 m + 90 m * noise(x / 400 m, z / 400 m, 3) + 24 m * noise(x / 60 m, z / 60 m)) * ease(clamp((off - 130 m) / 160 m, 0, 1))
+  return -(24 m) + clear_ * (max(one, two) * 1.25 + 9 m * noise(x / 120 m, z / 120 m))
+}
+fn temple(x: m, z: m) -> m {
+  let d = max(0 m, abs(over(x) - middle(z)) - 54 m - 24 m * noise(x / 190 m, z / 190 m, 3.1))
+  let rise = ease(clamp(d / 900 m, 0, 1))
+  let hill = 0.5 + 0.5 * noise(x / 330 m, z / 330 m, 5.2) + 0.5 * ridges(x / 760 m, z / 760 m)
+  // The great mountain at the end of the valley, which every run in this land rolls towards.
+  let e = (over(x) + 1350 m) / 1 m
+  let n = (z + 14700 m) / 1 m
+  let cone_ = pow(clamp(1 - sqrt(e * e + n * n) / 3400, 0, 1), 1.75)
+  return -(8 m) + 13 m * ease(clamp(d / 80 m, 0, 1)) + 0.05 * d + rise * hill * 210 m + ease(clamp((d - 20 m) / 1350 m, 0, 1)) * cone_ * 2050 m
+}
+fn hills(x: m, z: m) -> m { return snowy(x, z) * alps(x, z) + (1 - snowy(x, z)) * (1 - autumn(x, z)) * stacks(x, z) + autumn(x, z) * temple(x, z) }
+fn pines(x: m, z: m) -> num { return clamp((noise(x / 150 m, z / 150 m, 2) + 0.25) * 2.4, 0, 0.9) * snowy(x, z) }
+fn jungle(x: m, z: m) -> num { return 0.75 * (1 - snowy(x, z)) * (1 - autumn(x, z)) }
+fn maples(x: m, z: m) -> num { return clamp((noise(x / 120 m, z / 120 m, 3) + 0.42) * 2, 0, 0.8) * autumn(x, z) }
+fn golden(x: m, z: m) -> num { return clamp((noise(x / 90 m, z / 90 m, 11) + 0.05) * 1.6, 0, 0.6) * autumn(x, z) }
+fn dark(x: m, z: m) -> num { return clamp((noise(x / 170 m, z / 170 m, 8) - 0.1) * 2.4, 0, 0.7) * autumn(x, z) }
+fn meadow(x: m, z: m) -> num { return (0.55 + 0.4 * noise(x / 40 m, z / 40 m)) * max(snowy(x, z), autumn(x, z)) }
+fn boulders(x: m, z: m) -> num { return 0.16 + 0.3 * noise(x / 50 m, z / 50 m, 9) }
+
+state {
+  // Chosen before the run starts. A page that holds the game sets these.
+  level = 0
+  fur = 0
+  hat = 0
+  scarf = 0
+  ball_ = 0
+  trail = 0
+  magnet = false
+  cloud_hop = false
+  dasher = false
+  glider = false
+  halo = false
+  flow = false
+  zen = false
+  leaning = false
+  waits = false
+  crisp = false       // clear mornings everywhere
+
+  phase = Phase.Ready
+  why = Why.Fell
+  pause_ = 0.68 s
+  clock = 0 s
+  spent = 0 s
+  left = 24 s
+  falls = 0
+  lives = 3
+  far = 0 m
+
+  ground = false
+  under = 0           // the piece it rolls on
+  coyote = 0 s
+  buffer = 0 s
+  air_hops = 0
+  gliding = false
+  dash_wait = 0 s
+  dash_on = 0 s
+  halos = 0
+  orb = Orb.None
+  orb_time = 0 s
+  check_at = 0
+  safe = vec3(0 m, 0 m, 0 m)
+  fall_from = 0 m
+  was = vec3(0 m/s, 0 m/s, 0 m/s)
+
+  // Counted up, so that a page can hear about them.
+  taken = 0
+  paid = 0
+  streak = 0
+  streak_time = 0 s
+  best_streak = 0
+  hops = 0
+  clouds_ = 0
+  knocks = 0
+  bongs = 0
+  rides = 0
+  rings = 0
+  slams = 0
+  saves_ = 0
+  blocks = 0
+  dashes = 0
+  orbs_ = 0
+  smashed = 0
+  checked = 0
+  splashes = 0
+
+  heading = 0 rad
+  held = 0 s          // the camera keeps still for a moment after a knock
+  tilt = vec2(0, 0)
+  eye = vec3(0 m, 0 m, 0 m)
+  aim = vec3(0 m, 0 m, 0 m)
+  shake = 0
+  koda = 0 rad        // which way Koda looks
+  step_ = 0 rad
+  rolled = yaw(0 deg)
+  shop = false        // Koda stands close, to be dressed
+  mote = 0
+  mote_wait = 0 s
+  song = -1
+  opening = true
+}
+keep { level, fur, hat, scarf, ball_, trail, magnet, cloud_hop, dasher, glider, halo, flow, zen, leaning, waits, crisp }
+
+fn chapter() -> num { return if level == ENDLESS then min(2, floor(round_(Ball.position.z))) else Level[level].chapter }
+fn origin() -> vec3 m { return vec3(Level[level].x0, Level[level].y0, Level[level].z0) }
+// How many laps ahead a piece of the endless run has moved to stay in front of the ball.
+fn laps(z: m) -> num { return if level == ENDLESS then max(0, ceil((z + Level[level].z0 - Ball.position.z - 45 m) / LAP)) else 0 }
+fn thing(i: num) -> vec3 m {
+  let t = Thing[i]
+  return origin() + vec3(t.x, t.y, t.z - laps(t.z) * LAP)
+}
+fn gate() -> vec3 m { return origin() + vec3(Level[level].gx, Level[level].gy, Level[level].gz) }
+fn has(power: Orb) -> bool { return (power == Orb.Magnet and magnet) or (power == Orb.Cloud and cloud_hop) or (power == Orb.Glide and glider) or (power == Orb.Halo and halo) or orb == power }
+
+body Land {
+  shape = landscape(hills, 34 m)
+  material = Turf
+  steep = Cliff
+  high = snow
+  snowline = 330 m
+  fixed = true
+}
+body Deck[40] {
+  shape = if Piece[Level[level].piece + index].kind == Kind.Table then cylinder(Piece[Level[level].piece + index].w / 2, Piece[Level[level].piece + index].h) else box(Piece[Level[level].piece + index].w, Piece[Level[level].piece + index].h, Piece[Level[level].piece + index].d)
+  material = if Level[level].chapter == 1 then Coral else if Level[level].chapter == 2 then Lacquer else Larch
+  position = vec3(Piece[Level[level].piece + index].x + Level[level].x0, Piece[Level[level].piece + index].y + Level[level].y0, Piece[Level[level].piece + index].z + Level[level].z0)
+  facing = yaw(Piece[Level[level].piece + index].yaw) * pitch(Piece[Level[level].piece + index].pitch) * roll(Piece[Level[level].piece + index].roll)
+  fixed = true
+  active = index < Level[level].pieces
+  lean = 0 rad
+  leaning_ = 0 1/s
+  drift = vec3(0 m/s, 0 m/s, 0 m/s)
+  lap = 0
+}
+body Ball {
+  shape = sphere(R)
+  material = Bubble
+  mass = 900 kg
+  position = vec3(Level[level].x0, Level[level].y0 + 2.8 m, Level[level].z0)
+  visible = false
+}
+// Panes stand across the fast slopes: ice in the snow, glass by the sea, thin wood in the hills.
+body Pane[3] {
+  shape = box(Thing[Level[level].pane_at + index].a * 0.94 m, 2 m, if Level[level].chapter == 0 then 0.05 m else 0.012 m)
+  material = if Level[level].chapter == 0 then ice else if Level[level].chapter == 1 then glass else pine
+  color = if Level[level].chapter == 2 then "#e9dfc6" else "#dff4ff"
+  position = vec3(Thing[Level[level].pane_at + index].x + Level[level].x0, Thing[Level[level].pane_at + index].y + Level[level].y0 + 1.02 m, Thing[Level[level].pane_at + index].z + Level[level].z0)
+  facing = pitch(Thing[Level[level].pane_at + index].b * 1 rad)
+  pieces = 18
+  fixed = true
+  active = index < Level[level].panes
+  hit = false
+  gone = 0 s
+}
+entity Leaf[90] { gone = false; pulled = vec3(0 m, 0 m, 0 m); lap = 0 }
+entity Bumper[12] { pulse = 0 }
+entity Boost[8] { wait_ = 0 s }
+entity Updraft[4] { wait_ = 0 s }
+entity Lotus[4] { wait_ = 0 s; squash_ = 0 }
+entity Gate[4] { rung = 0 s; lap = -1 }
+entity Power[10] { lap = -1 }
+entity Mote[48] { at = vec3(0 m, 0 m, 0 m); v = vec3(0 m/s, 0 m/s, 0 m/s); life = 0 s; gold_ = false; size_ = 0.05 m }
+
+world {
+  air = 0 kg/m^3
+  water = 0 m
+  waves = if Level[level].chapter == 1 then 0.9 m else 0.18 m
+  wind = vec3(Level[level].wind, 0 m/s, Level[level].wind * 0.4)
+  rain = if crisp then 0 else Level[level].rain
+  snow = if crisp then 0 else Level[level].snow
+}
+
+fn bob(i: num) -> vec3 m {
+  let t = Thing[i]
+  let a = sin((clock * t.d / 1 s + t.e) * 1 rad) * t.c * 1 rad
+  return thing(i) + vec3(sin(a), -cos(a), 0) * t.a * 1 m
+}
+fn bob_speed(i: num) -> vec3 m/s {
+  let t = Thing[i]
+  let q = (clock * t.d / 1 s + t.e) * 1 rad
+  let a = sin(q) * t.c * 1 rad
+  return vec3(cos(a), sin(a), 0) * cos(q) * t.c * t.d * t.a * 1 m/s
+}
+
+// Little bits that Koda leaves behind, or that burst out of what he touches.
+fn scatter_(from: vec3 m, push_: m/s, many: num, golden_: bool) {
+  for i in 0..18 {
+    if i < many {
+      let bit = Mote[mote]
+      bit.at = from + vec3(random(-0.3 m, 0.3 m), random(-0.2 m, 0.2 m), random(-0.3 m, 0.3 m))
+      bit.v = vec3(random(-1, 1), random(0.1, 1.3), random(-1, 1)) * push_
+      bit.life = random(0.5 s, 0.95 s)
+      bit.gold_ = golden_
+      mote = mod(mote + 1, 48)
+    }
+  }
+}
+fn tune_in() {
+  let next = chapter()
+  if song != next {
+    song = next
+    if next == 0 { stop(Sea_song); stop(Shrine_song); play(Snow_song, 0.35) }
+    if next == 1 { stop(Snow_song); stop(Shrine_song); play(Sea_song, 0.35) }
+    if next == 2 { stop(Snow_song); stop(Sea_song); play(Shrine_song, 0.4) }
+  }
+}
+fn begin(fresh: bool) {
+  if fresh {
+    check_at = 0
+    left = Level[level].limit
+    spent = 0 s
+    clock = 0 s
+    taken = 0
+    streak = 0
+    orb = Orb.None
+    halos = if halo then 1 else 0
+    for l in Leaf { l.gone = false; l.pulled = vec3(0 m, 0 m, 0 m); l.lap = 0 }
+    for bell_ in Gate { bell_.lap = -1 }
+    for p in Power { p.lap = -1 }
+    for p in Pane {
+      if p.index < Level[level].panes { clear(p); p.active = true; p.hit = false; p.gone = 0 s }
+    }
+    if level == ENDLESS { lives = 3; far = 0 m; paid = 0 }
+  }
+  Ball.position = if level == ENDLESS and not fresh then safe else if check_at > 0 then thing(Level[level].check_at + check_at - 1) + vec3(0, 2.2 m, 0) else origin() + vec3(0, 2.8 m, 0)
+  Ball.velocity = vec3(0, 0, 0)
+  Ball.spin = vec3(0, 0, 0)
+  safe = Ball.position
+  fall_from = Ball.position.y
+  for d in Deck { d.lean = 0 rad; d.leaning_ = 0 1/s }
+  heading = 0 rad
+  koda = 0 rad
+  eye = Ball.position + vec3(0 m, 4.8 m, 9.2 m)
+  aim = Ball.position + vec3(0 m, 0.6 m, -6 m)
+  ground = false
+  coyote = 0 s
+  buffer = 0 s
+  air_hops = if has(Orb.Cloud) then 1 else 0
+  dash_wait = 0 s
+  dash_on = 0 s
+  gliding = false
+  phase = Phase.Ready
+}
+fn drop(reason: Why) {
+  falls += 1
+  why = reason
+  phase = Phase.Falling
+  pause_ = 0.45 s
+  play(Oops)
+  if level == ENDLESS and not zen {
+    lives -= 1
+    if lives <= 0 { phase = Phase.Over; play(Closing) }
+  }
+}
+fn more_flow() {
+  streak += 1
+  streak_time = if flow then 5.5 s else 3 s
+  best_streak = max(best_streak, streak)
+}
+
+// The pieces that move by themselves.
+fn carry_on() {
+  for d in Deck {
+    if d.index < Level[level].pieces {
+      let p = Piece[Level[level].piece + d.index]
+      let home = origin() + vec3(p.x, p.y, p.z - (if p.pace < 0 1/s and p.kind == Kind.Box then 0 else laps(p.z)) * LAP) // a pace below 0 says that it never comes round
+      if p.kind == Kind.Ferry {
+        let turn_ = clock * p.pace * 1 rad
+        d.drift = vec3(cos(turn_) * p.across * p.pace, 0 m/s, -(sin(turn_) * p.along * p.pace))
+        d.position = home + vec3(sin(turn_) * p.across, 0 m, cos(turn_) * p.along)
+      } else if p.kind == Kind.Seesaw {
+        let push_ = if under == d.index + 1 and ground then dot(inverse(d.facing) * (Ball.position - d.position), vec3(0, 0, 1)) / (p.d / 2) * 1.15 1/s^2 else 0 1/s^2
+        d.leaning_ += (push_ - d.lean * 1.4 1/s^2 - d.leaning_ * 2.2 1/s) * dt
+        d.lean += d.leaning_ * dt
+        if abs(d.lean) > p.tip { d.lean = clamp(d.lean, -(p.tip), p.tip); d.leaning_ = 0 1/s }
+        d.facing = yaw(p.yaw) * pitch(d.lean)
+        d.position = home
+      } else if p.kind == Kind.Table {
+        d.facing = yaw(clock * p.pace * 1 rad)
+        d.position = home
+      } else if level == ENDLESS { d.position = home }
+    }
+  }
+}
+
+tick {
+  if phase != Phase.Waiting and phase != Phase.Home and phase != Phase.Over { clock += dt }
+  carry_on()
+  shake = shake * (1 - 4 1/s * dt)
+  held = max(0 s, held - dt)
+  streak_time = max(0 s, streak_time - dt)
+  if streak_time == 0 s { streak = 0 }
+  for b in Bumper { b.pulse = max(0, b.pulse - 5 1/s * dt) }
+  for l in Lotus { l.squash_ = max(0, l.squash_ - 5.5 1/s * dt) }
+  for bell_ in Gate { bell_.rung = max(0 s, bell_.rung - dt) }
+  for bit in Mote { if bit.life > 0 s { bit.life -= dt; bit.v = bit.v + vec3(0, -7, 0) * 1 m/s^2 * dt; bit.at = bit.at + bit.v * dt } }
+  if begin_.pressed { begin(true); pause_ = 0.68 s }
+  step_ += (5.5 1/s + 0.45 1/m * speed(Ball)) * dt * 1 rad
+
+  if phase == Phase.Waiting {
+    Ball.position = origin() + vec3(0, 1.62 m, 0) + vec3(0, 0.08, 0) * sin(time * 3 rad/s) * 1 m
+    Ball.velocity = vec3(0, 0, 0)
+    ground = true
+    koda = PI + (if shop then sin(time * 0.9 rad/s) * 0.75 else sin(time * 1.4 rad/s) * 0.35)
+    rolled = yaw(0.6 rad/s * dt) * rolled
+    mote_wait -= dt
+    if shop and mote_wait <= 0 s { mote_wait = 0.11 s; scatter_(Ball.position - vec3(0, 0.6 m, 0), 0.6 m/s, 1, false) }
+    if not waits { begin(true); pause_ = 0.68 s }
+  } else if phase == Phase.Ready {
+    if opening {
+      opening = false
+      if not begin_.pressed { if waits { phase = Phase.Waiting } else { begin(true); pause_ = 0.68 s } }
+    }
+    tune_in()
+    eye = Ball.position + vec3(0 m, 4.8 m, 9.2 m)
+    aim = Ball.position + vec3(0 m, 0.6 m, -6 m)
+    pause_ -= dt
+    if pause_ <= 0 s and phase == Phase.Ready { phase = Phase.Rolling; play(Go) }
+  } else if phase == Phase.Falling {
+    push(Ball, vec3(0, -1, 0) * Ball.mass * (PULL - 9.81 m/s^2))
+    pause_ -= dt
+    if pause_ <= 0 s {
+      let again = why == Why.Late or (check_at == 0 and level != ENDLESS)
+      begin(again)
+      pause_ = 0.12 s
+    }
+  } else if phase == Phase.Home {
+    Ball.velocity = Ball.velocity * (1 - 3 1/s * dt)
+  }
+
+  if phase == Phase.Rolling or phase == Phase.Ready {
+    let way = if length(move) > 1 then move * (1 / length(move)) else move
+    let ahead = vec3(-sin(heading), 0, -cos(heading))
+    let right_ = vec3(cos(heading), 0, -sin(heading))
+    let to = right_ * way.x + ahead * way.y
+    tilt = tilt + (way - tilt) * min(1, dt * 8 1/s)
+
+    // What it touches.
+    let before_ = ground
+    ground = false
+    for d in Deck {
+      if d.active and touching(Ball, d) {
+        let up = inverse(d.facing) * (Ball.position - d.position)
+        if up.y > 0 m {
+          ground = true
+          if under != d.index + 1 { under = d.index + 1 }
+          let p = Piece[Level[level].piece + d.index]
+          if p.kind == Kind.Ferry { Ball.position = Ball.position + d.drift * dt }
+          if p.kind == Kind.Table {
+            let off = Ball.position - d.position
+            let carried = vec3(off.z * p.pace, 0 m/s, -(off.x * p.pace))
+            Ball.position = Ball.position + carried * dt
+            Ball.velocity = Ball.velocity + (carried - vec3(Ball.velocity.x, 0 m/s, Ball.velocity.z)) * 0.35 1/s * dt
+          }
+          if level == ENDLESS and p.kind == Kind.Box and abs(p.pitch) < 0.1 rad { safe = d.position + vec3(0, 2.6 m, 0) }
+        }
+      }
+    }
+    if ground {
+      let hard = impact(Ball)
+      if hard > 14 m/s and not before_ {
+        Ball.velocity = Ball.velocity + vec3(0, 0.2, 0) * hard
+        shake = max(shake, 0.28)
+        slams += 1
+      }
+      if not before_ and Ball.position.y < fall_from - 3 m and was.y < -(8.5 m/s) { saves_ += 1 }
+      coyote = 0.1 s
+      fall_from = Ball.position.y
+      air_hops = if has(Orb.Cloud) then 1 else 0
+    } else { coyote = max(0 s, coyote - dt); fall_from = max(fall_from, Ball.position.y) }
+
+    // A pane that has just burst takes hardly any speed.
+    for p in Pane {
+      if p.index < Level[level].panes and not p.hit and broken(p) > 0.02 {
+        p.hit = true
+        smashed += 1
+        Ball.velocity = was * 0.97
+        shake = max(shake, 0.2)
+      }
+      // Once Koda is far off, the bits are swept up.
+      if p.hit and p.gone < 9 s {
+        p.gone += dt
+        if p.gone > 1.6 s { clear(p); p.gone = 10 s }
+      }
+    }
+
+    if phase == Phase.Rolling {
+      // Hops.
+      if jump.pressed { buffer = 0.12 s }
+      if buffer > 0 s and coyote > 0 s {
+        Ball.velocity = vec3(Ball.velocity.x, max(Ball.velocity.y, 0 m/s) + HOP, Ball.velocity.z)
+        coyote = 0 s; buffer = 0 s; ground = false; hops += 1
+        play(Hop_)
+      } else if jump.pressed and not ground and air_hops > 0 {
+        air_hops -= 1
+        buffer = 0 s
+        clouds_ += 1
+        Ball.velocity = vec3(Ball.velocity.x, max(Ball.velocity.y * 0.25, 0 m/s) + HOP * 0.92, Ball.velocity.z)
+        play(Cloud)
+      }
+      buffer = max(0 s, buffer - dt)
+      gliding = has(Orb.Glide) and not ground and jump and Ball.velocity.y < -(1.2 m/s)
+      if gliding { Ball.velocity = vec3(Ball.velocity.x, max(Ball.velocity.y, -(3.8 m/s)), Ball.velocity.z) }
+
+      dash_wait = max(0 s, dash_wait - dt)
+      dash_on = max(0 s, dash_on - dt)
+      if dash.pressed and dasher and dash_wait == 0 s {
+        dash_wait = 4 s; dash_on = 0.55 s; dashes += 1
+        Ball.velocity = Ball.velocity + (if length(way) > 0.15 then normalize(to) else ahead) * 13.5 m/s
+        play(Whoosh)
+      }
+      if slow.pressed and not ground and Ball.velocity.y < 6 m/s {
+        Ball.velocity = vec3(Ball.velocity.x, min(Ball.velocity.y, -(SLAM)), Ball.velocity.z)
+        play(Dive)
+      }
+    }
+
+    // The world tips under the ball: a sideways pull, and a little less downwards.
+    let down = PULL * cos(min(1, length(way)) * TIP) - 9.81 m/s^2
+    let along_ = if phase == Phase.Rolling then to * PULL * sin(TIP) else vec3(0 m/s^2, 0 m/s^2, 0 m/s^2)
+    push(Ball, (along_ + vec3(0, -1, 0) * down) * Ball.mass)
+    let drag = if ground and slow then 9.4 1/s else 0.18 1/s
+    var v = Ball.velocity
+    v = vec3(v.x * (1 - drag * dt), clamp(v.y, -(44 m/s), 28 m/s), v.z * (1 - drag * dt))
+    let flat = length(vec2(v.x, v.z))
+    if flat > TOP { v = vec3(v.x * TOP / flat, v.y, v.z * TOP / flat) }
+
+    for b in Bumper {
+      if b.index < Level[level].bumpers {
+        let i = Level[level].bumper_at + b.index
+        let at = thing(i)
+        let off = Ball.position - at
+        let reach = R + Thing[i].a * 1 m
+        let gap = length(vec2(off.x, off.z))
+        if abs(off.y) < 1.6 m and gap < reach and gap > 0.01 m {
+          let n = vec3(off.x / gap, 0, off.z / gap)
+          Ball.position = Ball.position + n * (reach - gap)
+          let into = dot(v, n)
+          if into < 0 m/s {
+            b.pulse = 1
+            if dash_on > 0 s { play_at(Boing, at, 0.5) }
+            else if halos > 0 { halos -= 1; blocks += 1; play(Chime) }
+            else {
+              v = v - n * into * 2.35 + n * 13 m/s
+              knocks += 1
+              shake = max(shake, 0.25)
+              play_at(Boing, at, clamp((7 m/s - into) / 18 m/s, 0.4, 1))
+            }
+          }
+        }
+      }
+    }
+    for k in 0..6 {
+      if k < Level[level].bells {
+        let i = Level[level].bell_at + k
+        let at = bob(i)
+        let off = Ball.position - at
+        let reach = R + Thing[i].b * 1 m
+        let gap = length(off)
+        if gap < reach and gap > 0.01 m {
+          let n = off / gap
+          Ball.position = Ball.position + n * (reach - gap + 0.02 m)
+          let into = dot(v - bob_speed(i), n)
+          if into < 0 m/s {
+            bongs += 1
+            play_at(Bong, at, 1)
+            if dash_on > 0 s { v = v + n * 5 m/s }
+            else if halos > 0 { halos -= 1; blocks += 1; v = vec3(v.x + n.x * 6.5 m/s, max(v.y, 4 m/s), v.z + n.z * 6.5 m/s) }
+            else {
+              let blow = max(-into * 1.35, 19 m/s)
+              v = vec3(v.x + n.x * blow, v.y + max(0.28, n.y) * 7.8 m/s, v.z + n.z * min(blow, 16.5 m/s))
+              held = 0.28 s
+              shake = max(shake, 0.32)
+            }
+          }
+        }
+      }
+    }
+    for b in Boost {
+      b.wait_ = max(0 s, b.wait_ - dt)
+      if b.index < Level[level].boosts and b.wait_ == 0 s {
+        let i = Level[level].boost_at + b.index
+        let off = Ball.position - thing(i)
+        if abs(off.x) < 2.2 m and abs(off.z) < 2.8 m and abs(off.y) < 2 m {
+          b.wait_ = 0.8 s
+          v = v + vec3(0, 0, -1) * Thing[i].a * 1 m/s
+          rides += 1
+          more_flow()
+          play(Whoosh)
+        }
+      }
+    }
+    for u in Updraft {
+      u.wait_ = max(0 s, u.wait_ - dt)
+      if u.index < Level[level].updrafts {
+        let i = Level[level].updraft_at + u.index
+        let off = Ball.position - thing(i)
+        if length(vec2(off.x, off.z)) < Thing[i].a * 1 m and off.y > -(4 m) and off.y < 9 m {
+          let taper = clamp(1 - (off.y - 4.2 m) / 4.8 m, 0.15, 1)
+          v = vec3(v.x, min(7.8 m/s, v.y + (Thing[i].b * 1 m/s^2 * taper + PULL * 0.65) * dt), v.z)
+          if u.wait_ == 0 s { u.wait_ = 0.85 s; play(Cloud) }
+        }
+      }
+    }
+    for l in Lotus {
+      l.wait_ = max(0 s, l.wait_ - dt)
+      if l.index < Level[level].lotuss and l.wait_ == 0 s {
+        let i = Level[level].lotus_at + l.index
+        let off = Ball.position - thing(i)
+        if length(vec2(off.x, off.z)) < Thing[i].a * 1 m + 0.45 m and abs(off.y) < 1.7 m {
+          l.wait_ = 0.55 s; l.squash_ = 1; rides += 1
+          v = vec3(v.x * 0.6, Thing[i].b * 1 m/s, clamp(min(v.z, Thing[i].c * 1 m/s), -(19 m/s), -(12.8 m/s)))
+          play(Bounce_)
+        }
+      }
+    }
+    for bell_ in Gate {
+      if bell_.index < Level[level].gates {
+        let i = Level[level].gate_at + bell_.index
+        let off = Ball.position - thing(i)
+        if bell_.lap < laps(Thing[i].z) and length(vec2(off.x, off.z)) < 4.5 m and abs(off.y) < 5.5 m {
+          bell_.lap = laps(Thing[i].z)
+          bell_.rung = 4 s
+          rings += 1
+          v = v + vec3(0, 0, -4.2) * 1 m/s
+          more_flow()
+          play(Chimes)
+        }
+      }
+    }
+    Ball.velocity = v
+    was = v
+    // It rolls without slipping, whatever it does.
+    if ground { Ball.spin = vec3(v.z, 0 m/s, -v.x) / R }
+
+    for l in Leaf {
+      if l.index < Level[level].leafs {
+        let i = Level[level].leaf_at + l.index
+        let lap_now = laps(Thing[i].z)
+        if l.lap != lap_now { l.lap = lap_now; l.gone = false; l.pulled = vec3(0 m, 0 m, 0 m) }
+        if not l.gone {
+          let off = Ball.position - (thing(i) + l.pulled)
+          let gap = length(off)
+          if has(Orb.Magnet) and gap < 6.3 m and gap > 0.5 m { l.pulled = l.pulled + off * min(1, dt * 7.5 1/s) }
+          if gap < 1.95 m {
+            l.gone = true
+            taken += 1
+            scatter_(thing(i) + l.pulled, 2.4 m/s, 6, true)
+            more_flow()
+            let worth = min(5, 1 + floor(streak / 3))
+            paid += round(worth * (if flow then 1.5 else 1) * (if level == ENDLESS then 2 else 1))
+            play(Ting, 0.7, 1 + 0.06 * min(streak, 12))
+          }
+        }
+      }
+    }
+    for p in Power {
+      if p.index < Level[level].orbs {
+        let i = Level[level].orb_at + p.index
+        if p.lap < laps(Thing[i].z) and distance(Ball.position, thing(i)) < 2.1 m {
+          p.lap = laps(Thing[i].z)
+          let which = Thing[i].a
+          orb = if which == 0 then Orb.Magnet else if which == 1 then Orb.Cloud else if which == 2 then Orb.Glide else Orb.Halo
+          orb_time = 9 s
+          if orb == Orb.Halo { halos = max(halos, 1) }
+          if orb == Orb.Cloud { air_hops = 1 }
+          orbs_ += 1
+          play(Chimes)
+        }
+      }
+    }
+    if orb_time > 0 s { orb_time -= dt; if orb_time <= 0 s { orb = Orb.None } }
+    for k in 0..2 {
+      if k < Level[level].checks and check_at <= k {
+        let off = Ball.position - thing(Level[level].check_at + k)
+        if length(vec2(off.x, off.z)) < 4.2 m and abs(off.y) < 4.5 m { check_at = k + 1; checked += 1; play(Chimes) }
+      }
+    }
+
+    // How a run ends.
+    if phase == Phase.Rolling {
+        spent += dt
+      if level == ENDLESS and every(1 s) { tune_in() }
+      mote_wait -= dt
+      if mote_wait <= 0 s and length(vec2(Ball.velocity.x, Ball.velocity.z)) > 2.2 m/s { mote_wait = 0.055 s; scatter_(Ball.position - vec3(0, 0.5 m, 0), 0.7 m/s, 1, false) }
+      if level == ENDLESS { far = max(far, origin().z - Ball.position.z) }
+      else {
+        let off = Ball.position - gate()
+        if length(vec2(off.x, off.z)) < 4.1 m and abs(off.y - 1.5 m) < 4.5 m { phase = Phase.Home; play(Fanfare); scatter_(gate() + vec3(0, 2.4 m, 0), 6 m/s, 18, true) }
+        else if not zen {
+          let sooner = left
+          left = max(0 s, left - dt)
+          if left < 10 s and floor(left / 1 s) != floor(sooner / 1 s) { play(Tock) }
+          if left == 0 s { check_at = 0; drop(Why.Late) }
+        }
+      }
+      if phase == Phase.Rolling and (Ball.position.y < 1 m or (Ball.position.y < fall_from - 24 m and Ball.position.y < origin().y + (if level == ENDLESS then -(12 m) else Level[level].fall + 12 m))) {
+        if halos > 0 {
+          halos -= 1; blocks += 1
+          Ball.position = vec3(Ball.position.x, Ball.position.y + 5.5 m, Ball.position.z)
+          Ball.velocity = vec3(Ball.velocity.x * 0.35, 24 m/s, Ball.velocity.z * 0.35)
+          fall_from = Ball.position.y
+          play(Chimes)
+        } else {
+          if Ball.position.y < 1.2 m { splashes += 1; play_at(Splash, Ball.position) }
+          drop(Why.Fell)
+        }
+      }
+    }
+  }
+
+  // The camera looks where the ball goes, a little late, and pulls back with speed.
+  let v = Ball.velocity
+  let fast = length(vec2(v.x, v.z))
+  if fast > 0.3 m/s {
+    var off = atan2(-(v.x), -(v.z)) - koda
+    if off > PI { off -= 2 * PI }
+    if off < -PI { off += 2 * PI }
+    koda += off * min(1, dt * 11 1/s)
+  }
+  rolled = turn(vec3(1, 0, 0), 0 rad) * turn(if fast > 0.05 m/s then normalize(vec3(v.z, 0 m/s, -(v.x))) else vec3(1, 0, 0), fast * dt / R) * rolled
+  if phase == Phase.Rolling {
+    if fast > 2.6 m/s and held == 0 s {
+      var off = atan2(-(v.x), -(v.z)) - heading
+      if off > PI { off -= 2 * PI }
+      if off < -PI { off += 2 * PI }
+      heading = clamp(heading + off * (1 - exp(-(dt * 2.4 1/s))), -(0.95 rad), 0.95 rad)
+    }
+    let back = 9 m + clamp(fast * 0.075 s, 0 m, 2.2 m)
+    let lift_ = 5.3 m + clamp(fast * 0.03 s, 0 m, 1.1 m) + clamp(-(v.y) * 0.14 s, 0 m, 1.6 m)
+    let want = Ball.position + vec3(sin(heading) * back, lift_, cos(heading) * back)
+    eye = eye + (want - eye) * (1 - exp(-(dt * 8 1/s)))
+    let reach = 7.2 m + clamp((fast - 10 m/s) * 0.22 s, 0 m, 4.2 m)
+    let look_ = Ball.position + vec3(-(sin(heading) * reach), 0.55 m + clamp(v.y * 0.12 s, -(2 m), 1.4 m), -(cos(heading) * reach))
+    aim = aim + (look_ - aim) * (1 - exp(-(dt * 11 1/s)))
+  } else if phase == Phase.Falling or phase == Phase.Over {
+    aim = aim + (Ball.position - aim) * min(1, dt * 7 1/s)
+  } else if phase == Phase.Home or phase == Phase.Waiting {
+    heading += 0.35 1/s * dt * 1 rad
+  }
+}
+
+view {
+  let l = Level[level]
+  let at = Ball.position
+  let part = chapter()
+  let fast = length(vec2(Ball.velocity.x, Ball.velocity.z))
+
+  // Where we look from.
+  let jolt = vec3(noise(time * 31 / 1 s, 1), noise(time * 29 / 1 s, 5), 0) * shake * 0.5 m
+  if phase == Phase.Waiting {
+    if shop { camera(at + vec3(sin(time * 0.22 rad/s) * 1.15 m, 0.75 m, 3.9 m), at + vec3(0, -0.5 m, 0)); lens(30 mm, 42 mm) }
+    else { camera(at + vec3(sin(time * 0.18 rad/s) * 0.9 m, 1.7 m, 6.2 m), at + vec3(0, 0.35 m, -12 m)); lens(22 mm, 36 mm) }
+  } else if phase == Phase.Home {
+    let goal_ = gate()
+    camera(goal_ + vec3(cos(heading) * 11 m, 5 m, sin(heading) * 11 m), goal_ + vec3(0, 1.6 m, 0))
+    lens(24 mm, 34 mm)
+  } else {
+    let wide = 1 + clamp((fast - 12 m/s) / 60 m/s, 0, 0.3) + (if dash_on > 0 s then 0.1 else 0)
+    camera(eye + jolt, aim + jolt)
+    lens(20 mm / wide, 43 mm / wide)
+    if leaning { bank(tilt.x * 0.095 rad) }
+  }
+  aperture(11)
+  exposure(if l.sun_high < 12 deg and not crisp then 0.2 else 0.35)
+  sun(if crisp then 44 deg else l.sun_high, if crisp then 120 deg else l.sun_way)
+  clouds(if crisp then 0.25 else l.cloud)
+  haze(if crisp then 1 else l.haze)
+  scatter("pine", 6.5 m, pines)
+  scatter("tree", 8 m, jungle, "#4d6b2f")
+  scatter("bush", 4 m, jungle)
+  scatter("tree", 9 m, maples, "#a8391d")
+  scatter("tree", 11 m, golden, "#c98a2b")
+  scatter("pine", 9 m, dark)
+  scatter("tussock", 0.9 m, meadow)
+  scatter("stone", 4 m, boulders)
+
+  // Koda, upright in the ball while the ball rolls round.
+  let c = Look[fur].fur
+  let way = yaw(koda) * roll(-(tilt.x) * 0.22 rad)
+  let swing = if ground and fast > 0.3 m/s then sin(step_) * clamp(fast / 13 m/s, 0.15, 0.85) else 0
+  let up = if ground then 0 else 1
+  let base = at + vec3(0, 0.02 m, 0)
+  place(model("koda-body.glb", 0.756 m), cloth, base + way * vec3(0, -0.15 m, 0.0275 m), way, c)
+  place(model("koda-scarf.glb", 0.1634 m), cloth, base + way * vec3(0, 0.0306 m, 0.0506 m), way, Look[scarf].scarf)
+  let head = way * yaw(-(tilt.x) * 0.34 rad) * pitch(clamp(Ball.velocity.y * 0.03 s/m, -0.22, 0.26) * 1 rad)
+  let neck = base + way * vec3(0, 0.3 m, -0.02 m)
+  place(model("koda-head.glb", 0.6617 m), cloth, neck + head * vec3(0, 0.0093 m, -0.0316 m), head, c)
+  if hat == 0 { place(model("hat-sprig.glb", 0.1832 m), cloth, neck + head * vec3(-0.2125 m, 0.3042 m, -0.009 m), head) }
+  if hat == 1 { place(model("hat-sunhat.glb", 0.3338 m), cloth, neck + head * vec3(0, 0.3629 m, 0.0172 m), head) }
+  if hat == 2 { place(model("hat-sakura.glb", 0.112 m), cloth, neck + head * vec3(0.0124 m, 0.302 m, 0), head) }
+  if hat == 3 { place(model("hat-beanie.glb", 0.5043 m), cloth, neck + head * vec3(0, 0.311 m, 0.04 m), head) }
+  if hat == 4 { place(model("hat-crown.glb", 0.195 m), gold, neck + head * vec3(0.0082 m, 0.3575 m, -0.0285 m), head) }
+  if hat == 5 { place(model("hat-kitsune.glb", 0.3241 m), cloth, neck + head * vec3(0.1211 m, 0.2926 m, -0.1555 m), head) }
+  for k in 0..2 {
+    let side = k * 2 - 1
+    let arm = way * pitch((side * swing * 0.85 - up * 0.85) * 1 rad) * roll(side * up * 0.3 rad)
+    place(model("koda-arm.glb", 0.3681 m), cloth, base + way * vec3(side * 0.31 m, 0.01 m, -0.04 m) + arm * vec3(0, -0.184 m, 0), arm, c)
+    let leg = way * pitch((-(side) * swing + up * 0.55) * 1 rad)
+    place(model("koda-leg.glb", 0.3876 m), cloth, base + way * vec3(side * 0.15 m, -0.41 m, 0) + leg * vec3(0, -0.1938 m, 0), leg, c)
+  }
+  if gliding { place(model("parasol.glb", 0.874 m), Bamboo, at + vec3(0, 1.28 m, 0), yaw(time * 1.4 rad/s)) }
+  place(model("ball.glb", 1.808 m), glass, at, rolled, Look[ball_].ball)
+  // What he leaves behind, and the ghost of the best run.
+  for bit in Mote {
+    if bit.life > 0 s {
+      let ink = if bit.gold_ then "#ffd34d" else if mod(bit.index, 3) == 0 then Look[trail].trail1 else if mod(bit.index, 3) == 1 then Look[trail].trail2 else Look[trail].trail3
+      let tumble = turn(vec3(0.6, 0.8, 0), bit.life * 9 rad/s)
+      if bit.gold_ or trail == 2 or trail == 5 { place(sphere(0.045 m), Firefly, bit.at, tumble, ink) }
+      else if trail == 1 { place(box(0.16 m, 0.012 m, 0.11 m), cloth, bit.at, tumble, ink) }
+      else if trail == 3 { place(box(0.22 m, 0.02 m, 0.07 m), cloth, bit.at, tumble, ink) }
+      else if trail == 4 { place(sphere(0.065 m), snow, bit.at, tumble, ink) }
+      else { place(sphere(0.05 m), glass, bit.at, tumble, ink) }
+    }
+  }
+  if Ghost.size > 2 and phase == Phase.Rolling {
+    let n = spent / 0.1 s
+    let one = Ghost[floor(n)]
+    let two = Ghost[floor(n) + 1]
+    let share = n - floor(n)
+    if n < Ghost.size - 1 { place(model("ball.glb", 1.5 m), glass, origin() + vec3(lerp(one.x, two.x, share), lerp(one.y, two.y, share), lerp(one.z, two.z, share)), yaw(time * 1 rad/s), "#8fd8ff") }
+  }
+  if halos > 0 { for i in 0..10 { let a = i * 36 deg + time * 1.8 rad/s; place(sphere(0.05 m), gold, at + vec3(cos(a) * 1.25 m, sin(a * 2) * 0.12 m, sin(a) * 1.25 m), yaw(0 deg), "#ffe27a") } }
+
+  // The runs: boards or stone, an edge you can see at speed, and what holds them up.
+  let edge = if l.chapter == 0 then "#f0e6d2" else if l.chapter == 1 then "#3fa58c" else "#b8301c"
+  for d in Deck {
+    if d.active {
+      let p = Piece[l.piece + d.index]
+      if p.kind == Kind.Table {
+        place(cylinder(p.w / 2 + 0.12 m, 0.3 m), brass, d.position + vec3(0, 0.36 m, 0), d.facing)
+        for i in 0..6 { let a = d.facing * yaw(i * 60 deg); place(box(0.22 m, 0.02 m, p.w * 0.32), brass, d.position + a * vec3(0, p.h / 2 + 0.006 m, -(p.w) * 0.27), a) }
+        place(cylinder(1.1 m, 40 m), if l.chapter == 1 then marble else granite, d.position + vec3(0, -(20.6 m), 0))
+      } else {
+        for k in 0..2 {
+          let side = k * 2 - 1
+          place(box(0.2 m, 0.05 m, p.d - 0.02 m), plastic, d.position + d.facing * vec3(side * (p.w / 2 - 0.1 m), p.h / 2 + 0.005 m, 0 m), d.facing, edge)
+        }
+        if p.kind == Kind.Ferry { place(box(p.w * 0.8, 0.5 m, p.d * 0.8), brass, d.position + d.facing * vec3(0, -(p.h) / 2 - 0.2 m, 0), d.facing) }
+        else {
+          let ends = if p.kind == Kind.Seesaw or p.d < 9 m then 1 else 2
+          for k in 0..2 {
+            if k < ends {
+              let along_ = if ends == 1 then 0 m else (k * 2 - 1) * p.d * 0.36
+              let mid = d.position + d.facing * vec3(0 m, -(p.h) / 2 - 0.18 m, along_)
+              place(box(p.w * 0.96, 0.36 m, 0.42 m), if l.chapter == 1 then marble else oak, mid, d.facing, if l.chapter == 2 then "#a02a18" else "#ffffff")
+              for q in 0..2 {
+                let foot = mid + d.facing * vec3((q * 2 - 1) * p.w * 0.36, 0 m, 0 m)
+                let deep = ceil((foot.y + 7 m) / 2 m) * 2 m
+                if l.chapter == 1 { place(cylinder(0.42 m, deep), rock, foot - vec3(0 m, deep / 2, 0 m)) }
+                else { place(cylinder(0.24 m, deep), if l.chapter == 2 then pine else bark, foot - vec3(0 m, deep / 2, 0 m), yaw(0 deg), if l.chapter == 2 then "#a02a18" else "#7a6650") }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // What stands along them.
+  for i in 0..90 {
+    if i < l.leafs and not Leaf[i].gone {
+      let spot_ = thing(l.leaf_at + i) + Leaf[i].pulled
+      if distance(spot_, at) < 150 m { place(model("leaf.glb", 0.95 m), gold, spot_ + vec3(0, sin((time * 3.4 / 1 s + i) * 1 rad) * 0.2 m, 0), yaw((time * 2.6 / 1 s + i) * 1 rad)) }
+    }
+  }
+  for i in 0..12 {
+    if i < l.bumpers {
+      let t = Thing[l.bumper_at + i]
+      let swell = 1 + Bumper[i].pulse * 0.2
+      place(model("mushroom.glb", ceil(t.a * swell * 20) / 20 * 1.9 m), plastic, thing(l.bumper_at + i) - vec3(0, 0.02 m, 0))
+    }
+    if i < l.lanterns {
+      let spot_ = thing(l.lantern_at + i)
+      place(model("lantern.glb", 2.0412 m), granite, spot_ + vec3(0, 1.02 m, 0))
+      if l.sun_high < 22 deg or l.rain > 0.3 or l.snow > 0.5 { lamp(spot_ + vec3(0, 1.62 m, 0), 900 lm, 2300 K) }
+    }
+  }
+  for k in 0..6 {
+    if k < l.bells {
+      let i = l.bell_at + k
+      let pivot = thing(i)
+      let low = bob(i)
+      let line_ = normalize(pivot - low)
+      let hang = turn(vec3(0, 0, 1), atan2(low.x - pivot.x, pivot.y - low.y) * 1 rad)
+      place(model("bell.glb", Thing[i].b * 2.3 m), brass, low, hang)
+      place(cylinder(0.05 m, Thing[i].a * 1 m), steel, low + line_ * Thing[i].a * 0.5 m, hang)
+      place(box(13 m, 0.4 m, 0.4 m), oak, pivot + vec3(0, 0.2 m, 0), yaw(0 deg), if l.chapter == 2 then "#a02a18" else "#ffffff")
+      for q in 0..2 { place(cylinder(0.26 m, 46 m), if l.chapter == 2 then pine else bark, pivot + vec3((q * 2 - 1) * 6.2 m, -(22.8 m), 0), yaw(0 deg), if l.chapter == 2 then "#a02a18" else "#7a6650") }
+    }
+  }
+  for i in 0..6 {
+    if i < l.boosts {
+      let t = Thing[l.boost_at + i]
+      let flat_ = pitch(t.b * 1 rad)
+      for k in 0..3 {
+        let slide_ = mod(time * 1.6 / 1 s + k / 3, 1)
+        for q in 0..2 { place(box(1.25 m, 0.03 m, 0.3 m), Neon, thing(l.boost_at + i) + flat_ * vec3((q * 2 - 1) * 0.5 m, 0.14 m, 1.8 m - slide_ * 3.6 m), flat_ * yaw((1 - q * 2) * -34 deg)) }
+      }
+    }
+  }
+  for i in 0..3 {
+    if i < l.updrafts {
+      let foot = thing(l.updraft_at + i)
+      for k in 0..5 {
+        let rise = mod(time * 0.34 / 1 s + k / 5, 1)
+        for q in 0..12 { let a = (q * 30 + rise * 200) * 1 deg; place(sphere(0.09 m), glass, foot + vec3(cos(a) * Thing[l.updraft_at + i].a * 0.8 m, rise * 9.5 m - 1 m, sin(a) * Thing[l.updraft_at + i].a * 0.8 m)) }
+      }
+      smoke(foot, 0.25)
+    }
+    if i < l.lotuss { place(model("lotus.glb", (1 - ceil(Lotus[i].squash_ * 8) / 8 * 0.4) * 0.9123 m), wax, thing(l.lotus_at + i) + vec3(0, 0.44 m, 0)) }
+    if i < l.gates {
+      let spot_ = thing(l.gate_at + i) + vec3(0, 3 m, 0)
+      if part == 0 { place(model("gate-0.glb", 6.6192 m), oak, spot_) } else if part == 1 { place(model("gate-1.glb", 6.6192 m), oak, spot_) } else { place(model("gate-2.glb", 6.6192 m), oak, spot_) }
+    }
+  }
+  for i in 0..9 {
+    if i < l.orbs and Power[i].lap < laps(Thing[l.orb_at + i].z) {
+      let which = Thing[l.orb_at + i].a
+      place(sphere(0.45 m), glass, thing(l.orb_at + i) + vec3(0, sin((time * 3.6 / 1 s + i) * 1 rad) * 0.25 m, 0), yaw(time * 2 rad/s), if which == 0 then "#ff8a5c" else if which == 1 then "#9be7ff" else if which == 2 then "#9cf29a" else "#ffe27a")
+      place(sphere(0.2 m), gold, thing(l.orb_at + i) + vec3(0, sin((time * 3.6 / 1 s + i) * 1 rad) * 0.25 m, 0))
+    }
+  }
+  for k in 0..2 {
+    if k < l.checks {
+      let spot_ = thing(l.check_at + k)
+      for q in 0..2 { place(model("lantern.glb", 2.6 m), granite, spot_ + vec3((q * 2 - 1) * 2.1 m, 1.3 m, 0)) }
+      if check_at > k { lamp(spot_ + vec3(0, 2.6 m, 0), 2600 lm, 2400 K) }
+    }
+  }
+  if level != ENDLESS {
+    let goal_ = gate()
+    let spot_ = goal_ + vec3(0, 3 m, 0)
+    if part == 0 { place(model("gate-0.glb", 6.6192 m), oak, spot_) } else if part == 1 { place(model("gate-1.glb", 6.6192 m), oak, spot_) } else { place(model("gate-2.glb", 6.6192 m), oak, spot_) }
+    for i in 0..24 { let a = i * 15 deg + time * 1.4 rad/s; place(sphere(0.07 m), gold, goal_ + vec3(cos(a) * 2.3 m, 2.6 m + sin(a) * 2.1 m, 0), yaw(0 deg), "#ffe9a0") }
+    lamp(goal_ + vec3(0, 3.6 m, 1 m), 3000 lm, 2700 K)
+  }
+  if phase == Phase.Rolling and fast > 6 m/s and ground and (l.rain > 0.1 or l.snow > 0.3) { spray(at - vec3(0, 0.8 m, 0), min(1, fast / 26 m/s)) }
+  if dash_on > 0 s { sparks(at, 0.6) }
+  if phase == Phase.Rolling or phase == Phase.Falling { hear(Rush, at, 0.7 + fast / 50 m/s, clamp((fast - 8 m/s) / 40 m/s, 0, 0.5)) }
+}
+
+music Snow_song {
+  tempo 80
+  pluck "D4 . A4 . F#4 . A4 . B3 . F#4 . D4 . F#4 . G3 . D4 . B3 . D4 . A3 . E4 . C#4 . E4 ."
+  pad "D _ _ _ _ _ _ _ Bm _ _ _ _ _ _ _ G _ _ _ _ _ _ _ A _ _ _ _ _ _ _"
+  bells ". . . . A5 . . . . . F#5 . . . . . . . . . D5 . . . . . E5 . . . . ."
+  bass "D2 _ _ _ . . . . B1 _ _ _ . . . . G1 _ _ _ . . . . A1 _ _ _ . . . ."
+}
+music Sea_song {
+  tempo 92
+  bells "G4 . B4 D5 . B4 . D5 E4 . G4 B4 . G4 . B4 C4 . E4 G4 . E4 . G4 D4 . F#4 A4 . F#4 . A4"
+  pad "G _ _ _ _ _ _ _ Em _ _ _ _ _ _ _ C _ _ _ _ _ _ _ D _ _ _ _ _ _ _"
+  bass "G2 _ . G2 . . D2 . E2 _ . E2 . . B1 . C2 _ . C2 . . G2 . D2 _ . D2 . . A2 ."
+}
+music Shrine_song {
+  tempo 68
+  pluck "D4 . Eb4 G4 . A4 . . C5 . A4 G4 . Eb4 . . D4 . . G4 . . A4 . G4 . Eb4 . D4 . . ."
+  flute ". . . . . . . . . . . . . . . . A4 _ _ _ C5 _ A4 _ G4 _ _ _ _ _ . ."
+  pad "D3+A3 _ _ _ _ _ _ _ C3+G3 _ _ _ _ _ _ _ G3+D4 _ _ _ _ _ _ _ D3+A3 _ _ _ _ _ _ _"
+}
+
+hud {
+  if level == ENDLESS { stat("Distance", floor(far / 1 m), "m"); stat("Lives", lives) } else { stat("Time", ceil(left / 1 s)) }
+  stat("Leaves", taken)
+  if phase == Phase.Ready { message("Ready...") }
+  if phase == Phase.Home { message("Home!") }
+}
+
+sound Go { strike(brass, 0.12 m, 0.5); pause(0.08 s); strike(brass, 0.08 m, 0.5) }
+sound Hop_ { tone("sine", 300 Hz, 620 Hz, 0.16 s, 0.35); hiss(900 Hz, 0.12 s, 0.12) }
+sound Cloud { hiss(700 Hz, 0.35 s, 0.35); tone("sine", 380 Hz, 760 Hz, 0.25 s, 0.18) }
+sound Whoosh { hiss(1100 Hz, 0.5 s, 0.5); tone("sine", 180 Hz, 520 Hz, 0.35 s, 0.25) }
+sound Dive { hiss(500 Hz, 0.25 s, 0.4); tone("sine", 420 Hz, 120 Hz, 0.25 s, 0.3) }
+sound Boing { tone("sine", 160 Hz, 420 Hz, 0.18 s, 0.6); tone("triangle", 420 Hz, 210 Hz, 0.22 s, 0.3) }
+sound Bounce_ { tone("sine", 220 Hz, 700 Hz, 0.3 s, 0.4); strike(rubber, 0.4 m, 0.5) }
+sound Bong { strike(brass, 1.1 m, 1); tone("sine", 131 Hz, 130 Hz, 2.2 s, 0.35); tone("sine", 262.5 Hz, 262 Hz, 1.4 s, 0.16) }
+sound Ting { strike(glass, 0.05 m, 0.5); tone("sine", 1319 Hz, 1319 Hz, 0.35 s, 0.18) }
+sound Chime { strike(brass, 0.07 m, 0.5) }
+sound Chimes { strike(brass, 0.09 m, 0.5); pause(0.09 s); strike(brass, 0.07 m, 0.5); pause(0.09 s); strike(brass, 0.055 m, 0.5); pause(0.09 s); strike(brass, 0.045 m, 0.5) }
+sound Tock { strike(oak, 0.1 m, 0.6) }
+sound Splash { hiss(600 Hz, 0.9 s, 0.9); hiss(1800 Hz, 0.5 s, 0.4); tone("sine", 140 Hz, 60 Hz, 0.35 s, 0.4) }
+sound Oops { tone("triangle", 392 Hz, 262 Hz, 0.4 s, 0.3) }
+sound Closing { strike(brass, 0.3 m, 0.6); pause(0.25 s); strike(brass, 0.4 m, 0.6) }
+sound Fanfare { strike(brass, 0.16 m, 0.6); pause(0.12 s); strike(brass, 0.13 m, 0.6); pause(0.12 s); strike(brass, 0.1 m, 0.6); pause(0.12 s); strike(brass, 0.08 m, 0.8) }
+sound Rush { hiss(520 Hz, 2 s, 0.4) }
+
+always "the ball is somewhere near the run" { distance(vec2(Ball.position.x, Ball.position.y), vec2(Level[level].x0, 20 m)) < 400 m }
+always "the clock never runs backwards" { spent >= 0 s and left >= 0 s }
+goal "get off the first piece" { origin().z - Ball.position.z > 22 m }
+playtest "pushing forward rolls it forward" {
+  run 1 s
+  hold move = vec2(0, 1) for 1.5 s
+  expect origin().z - Ball.position.z > 8 m
+}
+playtest "a hop leaves the ground, and comes back" {
+  run 1.4 s
+  hold jump for 0.1 s
+  run 0.2 s
+  expect Ball.position.y > origin().y + 2.4 m
+  expect ground within 1.4 s
+}
+playtest "the first board of the endless run lies still" {
+  run 1 s
+  expect Deck[0].position.z > origin().z - 9 m
+}
+playtest "rolling off the side puts Koda back at the start" {
+  run 1 s
+  hold move = vec2(1, 0) for 3.5 s
+  expect falls >= 1
+  expect Ball.position.y > origin().y - 3 m within 3 s
+}
