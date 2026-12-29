@@ -9333,8 +9333,9 @@ layout(location = 0) out vec4 oNormal;
 layout(location = 1) out vec4 oMove;
 uniform vec4 uJitter;
 void main() {
-  Surface s = surface();
-  oNormal = vec4(s.normal, s.rough);
+  // Only reflections on screen need to know about bumps here, and the fast level has none.
+  if (uTier < 0.5) oNormal = vec4(normalize(gl_FrontFacing ? vNormal : -vNormal), 1.0);
+  else { Surface s = surface(); oNormal = vec4(s.normal, s.rough); }
   vec2 a = vNow.xy / vNow.w - uJitter.xy, b = vWas.xy / vWas.w - uJitter.zw;
   oMove = vec4((a - b) * 0.5, 0.0, 1.0);
 }`;
@@ -9842,8 +9843,8 @@ layout(location = 0) out vec4 oNormal;
 layout(location = 1) out vec4 oMove;
 uniform vec4 uJitter;
 void main() {
-  Surface s = surface();
-  oNormal = vec4(s.normal, s.rough);
+  if (uTier < 0.5) oNormal = vec4(normalize(vec3(-textureLod(uLandB, vec3(vWorld.xz * uRing[vRing].x + uRing[vRing].yz, float(vRing)), 0.0).xy, 1.0).xzy), 1.0);
+  else { Surface s = surface(); oNormal = vec4(s.normal, s.rough); }
   vec2 a = vNow.xy / vNow.w - uJitter.xy, b = vWas.xy / vWas.w - uJitter.zw;
   oMove = vec4((a - b) * 0.5, 0.0, 1.0);
 }`;
@@ -15254,6 +15255,14 @@ function keyPlan(controls) {
   for (const { name } of buttons) if (!plan.get(name)?.length) give(name, [spare.find((c) => !taken.has(c)) ?? 'Space']);
   return plan;
 }
+/** Whether this computer's graphics are the kind built into an older processor, or none at all. */
+function modest() {
+  const gl = document.createElement('canvas').getContext('webgl2');
+  const about = gl?.getExtension('WEBGL_debug_renderer_info');
+  const name = about ? gl.getParameter(about.UNMASKED_RENDERER_WEBGL) : '';
+  gl?.getExtension('WEBGL_lose_context')?.loseContext();
+  return /Intel.*\b(U?HD) Graphics|SwiftShader|llvmpipe|Basic Render/i.test(name);
+}
 const keyName = (code = '') => ({ Space: 'space', ShiftLeft: 'shift', ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓', Enter: 'enter' })[code] ?? code.replace(/^(Key|Digit)/, '').toLowerCase();
 
 /**
@@ -15323,7 +15332,7 @@ function playGame(home, program, { models, loadFile, connect, seed, quality, qui
   let watch = null; // set while a replay or another page drives the game
 
   // --- quality ---------------------------------------------------------------------------------
-  const guess = touch ? 'low' : 'medium';
+  const guess = touch || modest() ? 'low' : 'medium';
   const pickQuality = () => (qualityNames.includes(settings.quality) ? settings.quality : quality ?? memory.read(`${store}/speed`) ?? guess);
   function openRenderer(name) {
     // A canvas can only ever have one drawing context, so a new quality needs a new canvas.
