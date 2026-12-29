@@ -8217,7 +8217,8 @@ float noise_(float x, float y, float z) {
   return mix(flat_(i, a, f.xy), flat_(i + ivec3(0, 0, 1), a - vec3(0, 0, 1), f.xy), f.z); }
 float noise_(float x, float y) { vec3 p = vec3(x, y, 0.0); vec3 q = floor(p); vec3 a = p - q; return flat_(ivec3(q), a, fade_(a).xy); }
 float noise_(float x) { return noise_(x, 0.0); }
-float ridges_(float x, float y, float z) { float n = noise_(x, y, z); return max(0.0, 1.0 - 1.7 * sqrt(n * n + 0.003)); }
+float ridge_(float n) { return max(0.0, 1.0 - 1.7 * sqrt(n * n + 0.003)); }
+float ridges_(float x, float y, float z) { return ridge_(noise_(x, y, z)); }
 float ridges_(float x, float y) { return ridges_(x, y, 0.0); }
 float ease_(float t) { return smoothstep(0.0, 1.0, t); }
 float round_(float x) { return floor(x + 0.5); }
@@ -8228,7 +8229,7 @@ uint hash2_(ivec2 p) {
 float wave_(float t) { float u = 4.0 * abs(t - floor(t) - 0.5) - 1.0; float v = u * u; return u * (1.5707903 - v * (0.6458929 - v * (0.0794344 - v * 0.0043331))); }
 vec2 gullies_(vec2 p, vec2 s) {
   vec2 q = floor(p); ivec2 i = ivec2(q); vec2 t = vec2(0); float w = 0.0;
-  for (int b = -1; b <= 1; b++) for (int a = -1; a <= 1; a++) {
+  for (int b = -uOne; b <= uOne; b++) for (int a = -uOne; a <= uOne; a++) {
     uint h = hash2_(i + ivec2(a, b));
     vec2 d = p - q - vec2(a, b) - 0.25 - vec2(float(h & 0xffffu), float(h >> 16u)) / 131070.0;
     float k = max(0.0, 1.0 - dot(d, d) * 0.64); k *= k * k; float g = dot(d, s);
@@ -8249,7 +8250,7 @@ const OWN = { lerp: 'mix', atan2: 'atan', noise: 'noise_', ridges: 'ridges_', ea
 
 /**
  * @param {object} program a checked syntax tree
- * @returns {{ code: string, surveys: string[], names: Set<string>, consts: string[], problems: { at: object, what: string }[] }}
+ * @returns {{ code: string, surveys: string[], names: Set<string>, consts: string[], sites: object, problems: { at: object, what: string }[] }}
  */
 function landCode(program) {
   const fns = new Map(program.fns.map((f) => [f.v.value, f]));
@@ -8267,6 +8268,7 @@ function landCode(program) {
   const surveys = [];
   const problems = [];
   const out = [];
+  const order = []; // names, each after the ones it calls
   const no = (at, what) => {
     problems.push({ at, what });
     return '0.0';
@@ -8316,16 +8318,154 @@ function landCode(program) {
     if (kinds.includes(undefined)) return void no(f, 'land can only be shaped with numbers and vectors');
     const body = block(f.body); // visits what it calls first
     out.push(`${kinds[0]} f_${name}(${f.params.map((p, i) => `${kinds[i + 1]} l_${p.v.value}`).join(', ')}) ${body}`);
+    order.push(name);
   }
   wanted.forEach(visit);
-  return { code: out.join('\n'), surveys, names, consts: [...consts], problems };
+  const sites = {};
+  if (!problems.length) for (const name of order) out.push(inTwoSteps(fns.get(name), sites, text));
+  return { code: out.join('\n'), surveys, names, consts: [...consts], sites, problems };
+}
+
+/**
+ * Drivers write out every call to noise in full, and land can have twenty of them, which takes a Windows driver many
+ * seconds. So each function is written twice more: a_ only collects the places that it wants to know the noise at, and
+ * u_ uses the answers, which one short loop has worked out in between. A place that itself depends on noise can't be
+ * collected; those calls stay as they were. `sites` gets how many places each function collects.
+ */
+function inTwoSteps(f, sites, plain) {
+  const type = (t) => TYPES[t?.k];
+  const none = { float: '0.0', bool: 'false', vec2: 'vec2(0.0)', vec3: 'vec3(0.0)' };
+  const unsure = new Set(); // names of values that depend on noise
+  let count = 0;
+  let round = ''; // which time around a loop, for the places inside it
+  let late = 0; // above 0 where noise decides whether we get here at all
+  const both = (parts, write) => ({ a: write(parts.map((p) => p.a)), u: write(parts.map((p) => p.u)), wild: parts.some((p) => p.wild) });
+  const when = (wild, go) => {
+    if (wild) late += 1;
+    const r = go();
+    if (wild) late -= 1;
+    return r;
+  };
+  const at = (n) => {
+    const text = `at + ${count}${round}`;
+    count += n;
+    return text;
+  };
+  function part(e) {
+    switch (e.kind) {
+      case 'name': return { a: plain(e), u: plain(e), wild: e.ref.in === 'local' && unsure.has(e.name) };
+      case 'field': return e.ref.in === 'part' ? both([part(e.a)], ([a]) => `${a}.${e.field}`) : both([], () => plain(e));
+      case 'unary': return both([part(e.a)], ([a]) => `(${e.op === 'not' ? '!' : '-'}${a})`);
+      case 'power': return both([part(e.a)], ([a]) => `power_(${a}, ${e.n})`);
+      case 'binary': {
+        const a = part(e.a);
+        const b = when(a.wild && (e.op === 'and' || e.op === 'or'), () => part(e.b));
+        return both([a, b], ([x, y]) => `(${x} ${{ and: '&&', or: '||' }[e.op] ?? e.op} ${y})`);
+      }
+      case 'choose': {
+        const c = part(e.cond);
+        const [a, b] = when(c.wild, () => [part(e.a), part(e.b)]);
+        return both([c, a, b], ([x, y, z]) => `(${x} ? ${y} : ${z})`);
+      }
+      case 'call': {
+        const given = (e.name === 'survey' ? e.args.slice(1) : e.args).map(part);
+        const wild = given.some((p) => p.wild);
+        const list = (k) => given.map((p) => p[k]);
+        if (e.ref.in === 'fn') {
+          const n = sites[e.name];
+          if (n === 0) return both(given, (g) => `f_${e.name}(${g.join(', ')})`);
+          if (wild || late || n === null) return { a: none[type(e.type)] ?? '0.0', u: `f_${e.name}(${list('u').join(', ')})`, wild: true };
+          const where = at(n);
+          return { a: `a_${e.name}(${[...list('a'), where].join(', ')})`, u: `u_${e.name}(${[...list('u'), where].join(', ')})`, wild: true };
+        }
+        if (e.name === 'noise' || e.name === 'ridges') {
+          if (wild || late) return { a: '0.0', u: `${OWN[e.name]}(${list('u').join(', ')})`, wild: true };
+          const where = at(1);
+          return { a: `ask_(${[...list('a'), where].join(', ')})`, u: e.name === 'noise' ? `nOut[${where}]` : `ridge_(nOut[${where}])`, wild: true };
+        }
+        const head = plain(e).split('(')[0]; // its name in GLSL
+        return both(given, (g) => `${head}(${g.join(', ')})`);
+      }
+      default: return both([], () => plain(e));
+    }
+  }
+  const nameOf = (e) => (e.kind === 'field' ? nameOf(e.a) : e.name);
+  const block = (list) => both((list ?? []).map(statement), (s) => `{ ${s.join(' ')} }`);
+  const leaves = (list) => (list ?? []).some((s) => s.kind === 'return' || leaves(s.then) || leaves(s.other) || leaves(s.body));
+  function statement(s) {
+    switch (s.kind) {
+      case 'local': {
+        const v = part(s.value);
+        if (v.wild || late) unsure.add(s.v.value);
+        return both([v], ([x]) => `${type(s.value.type)} l_${s.v.value} = ${x};`);
+      }
+      case 'assign': {
+        const v = part(s.value);
+        if (v.wild || late) unsure.add(nameOf(s.target));
+        return both([v], ([x]) => `${plain(s.target)} ${s.op} ${x};`);
+      }
+      case 'if': {
+        const c = part(s.cond);
+        const [then, other] = when(c.wild, () => [block(s.then), s.other ? block(s.other) : null]);
+        if (c.wild && (leaves(s.then) || leaves(s.other))) late += 1; // whatever follows may not be reached
+        return both(other ? [c, then, other] : [c, then], ([x, y, z]) => `if (${x}) ${y}${z ? ` else ${z}` : ''}`);
+      }
+      case 'forRange': {
+        // Go through it until nothing more turns out to depend on noise, then once more to write it down.
+        const [from, outer, i] = [count, round, `i_${s.v.value}`];
+        let known;
+        do {
+          known = unsure.size;
+          count = from;
+          block(s.body);
+        } while (unsure.size > known);
+        const each = count - from;
+        count = from;
+        round = `${outer} + (${i} - ${s.from}) * ${each}`;
+        const body = block(s.body);
+        round = outer;
+        count = from + each * Math.max(0, s.to - s.from);
+        return both([body], ([x]) => `for (int ${i} = ${s.from}; ${i} < ${s.to}; ${i}++) { float l_${s.v.value} = float(${i}); ${x} }`);
+      }
+      default: return both([part(s.value)], ([x]) => `return ${x};`);
+    }
+  }
+  const body = block(f.body);
+  const name = f.v.value;
+  sites[name] = count > MOST_SITES ? null : count;
+  if (!sites[name]) return '';
+  const takes = [...f.params.map((p) => `${type(p.type)} l_${p.v.value}`), 'int at'].join(', ');
+  return `${type(f.result)} a_${name}(${takes}) ${body.a}\n${type(f.result)} u_${name}(${takes}) ${body.u}`;
+}
+const MOST_SITES = 48;
+
+/** A function of a place, as text that works out all its noise in one loop when there is enough of it to matter. */
+const askTwice = (land, list, args) => {
+  const most = Math.max(0, ...list.map((n) => land.sites?.[n] ?? 0));
+  return { most, ask: (n) => (land.sites?.[n] ? `a_${n}(${args}, 0);` : ''), use: (n) => `${land.sites?.[n] ? 'u' : 'f'}_${n}(${args}${land.sites?.[n] ? ', 0' : ''})` };
+};
+/** How full a place is, for every function in a list; `which` says which one to go by. */
+function fillCode(names, land) {
+  const { most, ask, use } = askTwice(land, names, 'p.x, p.y');
+  return `float fill_(vec2 p, int which) {
+${names.map((n, i) => (ask(n) ? `  if (which == ${i}) ${ask(n)}\n` : '')).join('')}${most ? `  hear_(${most});\n` : ''}${names.map((n, i) => `  if (which == ${i}) return ${use(n)};\n`).join('')}  return 1.0;
+}`;
 }
 
 /** The whole program text that gives the height of one landscape at a place. */
 function heightCode({ names: [height, route], depth, width }, land) {
   const f = (v) => num(v);
-  const strip = (name) => name.replace(/^f\$/, 'f_');
+  const own = (name) => name.replace(/^f\$/, '');
+  const { most, ask, use } = askTwice(land, [own(height)], 'p.x, p.y');
+  const way = askTwice(land, route ? [own(route)] : [], 'z');
+  const room = Math.max(1, ...Object.values(land.sites ?? {}));
   return `${LAND_MATHS}
+// The places that noise is wanted at, and the noise there. See inTwoSteps in glsl.js.
+vec3 nIn[${room}]; float nOut[${room}];
+float ask_(float x, float y, float z, int i) { nIn[i] = vec3(x, y, z); return 0.0; }
+float ask_(float x, float y, int i) { return ask_(x, y, 0.0, i); }
+float ask_(float x, int i) { return ask_(x, 0.0, 0.0, i); }
+void hear_(int n) { for (int i = 0; i < n * uOne; i++) nOut[i] = noise_(nIn[i].x, nIn[i].y, nIn[i].z); }
 ${land.surveys.map((_, i) => `uniform highp sampler2D uSurvey${i}; uniform vec3 uSurveyBox${i};
 float survey${i}_(float x, float z) {
   vec2 n = uSurveyBox${i}.yz - 1.0; vec2 p = vec2(x, z) / uSurveyBox${i}.x + n * 0.5; p -= floor(p / (2.0 * n)) * 2.0 * n; p = mix(p, 2.0 * n - p, step(n, p));
@@ -8336,7 +8476,7 @@ float survey${i}_(float x, float z) {
   for (int q = 0; q < 4; q++) for (int r = 0; r < 4; r++) h += a[r] * b[q] * texelFetch(uSurvey${i}, clamp(ivec2(i) + ivec2(r - 1, q - 1), ivec2(0), ivec2(n)), 0).r;
   return h; }`).join('\n')}
 ${land.text}
-float height_(vec2 p) { return ${strip(height)}(p.x, p.y); }
+float height_(vec2 p) { ${ask(own(height))}${most ? ` hear_(${most});` : ''} return ${use(own(height))}; }
 // Windows writes short loops and every call out in full, and then takes minutes over the result. So the land is
 // asked for in one place only, inside loops whose length it can't foresee.
 float eroded_(vec2 p, float finest) {
@@ -8351,7 +8491,10 @@ float eroded_(vec2 p, float finest) {
     vec2 s = vec2(-g.y, g.x) / l; vec2 c = gullies_(p * f + float(k) * vec2(5.13, 9.71), s);
     h += e * (c.x - 0.3); g -= e * c.y * 3.77 * f * s; a *= 0.48; f *= 1.97; }` : 'float h = height_(p);'}
   return h; }
-${route ? `vec2 road_(vec2 p) { vec2 c = ${strip(route)}(p.y); float s = (${strip(route)}(p.y + 4.0).x - ${strip(route)}(p.y - 4.0).x) / 8.0; return vec2((p.x - c.x) / sqrt(1.0 + s * s), c.y); }
+${route ? `vec2 road_(vec2 p) {
+  vec2 c = vec2(0.0); float s = 0.0;
+  for (int k = 0; k < 3 * uOne; k++) { float z = p.y + (k == 1 ? 4.0 : k == 2 ? -4.0 : 0.0); ${way.ask(own(route))}${way.most ? ` hear_(${way.most});` : ''} vec2 r = ${way.use(own(route))}; if (k == 0) c = r; else s += k == 1 ? r.x : -r.x; }
+  s /= 8.0; return vec2((p.x - c.x) / sqrt(1.0 + s * s), c.y); }
 float land_(vec2 p, float finest) {
   float h = eroded_(p, finest); vec2 r = road_(p); float d = abs(r.x); if (d > 420.0) return h;
   float crown = r.y - 0.018 * min(d, ${f(width / 2)}) - 0.05 * clamp(d - ${f(width / 2)}, 0.0, 1.6); float e = d - ${f(width / 2 + 1.6)};
@@ -8360,7 +8503,7 @@ float land_(vec2 p, float finest) {
 `;
 }
 
-return { LAND_MATHS, constant, landCode, heightCode };
+return { LAND_MATHS, constant, landCode, fillCode, heightCode };
 })();
 const $vista_js = (() => {
 // Draws endless land. Heights are worked out on the graphics card into a stack of square
@@ -8518,7 +8661,7 @@ function createVista(gl, kit, shape, level, surveyOf) {
   const reach = (N / 4 - STEP / 2 - PATCH * 2 * Math.SQRT2) * CELL; // how far the finest pieces go
   const slide = Math.max(0.7, (1 + (PATCH * 2 * Math.SQRT2 * CELL) / reach) / 2 + 0.01);
   const id = `land${(serial += 1)}`;
-  kit.define(`${id}raw`, [FULL, RAW({ names: shape.names, depth: shape.depth, width: shape.width }, { surveys: shape.source.surveys, text: shape.source.text })]);
+  kit.define(`${id}raw`, [FULL, RAW({ names: shape.names, depth: shape.depth, width: shape.width }, shape.source)]);
   kit.define(`${id}look`, [FULL, LOOK]);
   const stack = () => kit.texture(N, N, G.RGBA16F, { target: G.TEXTURE_2D_ARRAY, layers: rings, wrap: G.REPEAT });
   const raw = stack();
@@ -9329,7 +9472,8 @@ uniform sampler2DArray uShadowRaw;
 uniform sampler2DArrayShadow uShadow;
 uniform mat4 uShadowView[5];
 uniform vec4 uShadowSize; // metres across each cascade
-uniform float uShadowTexel, uTime, uFrame, uTier;
+uniform float uShadowTexel, uTime, uFrame;
+// uTier, the quality from 0 to 2, is written into the text by render.js, so drivers can leave out what a level never does.
 uniform sampler2D uEnv, uDiffuseSky, uShade, uDepth, uBefore, uNormals;
 uniform float uEnvLevels, uHasBefore, uExposure, uSkyHidden, uWaterLevel;
 uniform vec2 uScreen;
@@ -9605,7 +9749,7 @@ vec3 airBetween(vec3 color, vec3 p, vec3 eye, float jitter) {
   float c = dot(dir, uSunDir);
   float ph = 0.0796 * (1.0 - 0.36) / pow(1.36 - 1.2 * c, 1.5);
   float lit = 1.0;
-  if (uAir.w > 0.5 && far > 0.5) {
+  if (uTier > 0.5 && uAir.w > 0.5 && far > 0.5) {
     // Look for sunlight at points along the way, which makes visible shafts.
     lit = 0.0;
     float reach = min(far, 70.0);
@@ -10472,17 +10616,49 @@ const hash = (x, y, s) => {
 };
 const wrap = (i, n) => ((i % n) + n) % n;
 
+// Which way the noise leans at every corner of a grid, and where the points of cells() lie. They are the same for
+// every texel, so they are worked out once for each grid; a full-size pattern asks for them a hundred million times.
+const grids = new Array(1024);
+function gridFor(nx, ny, s, points) {
+  const at = (nx * 31 + ny * 7 + s * 5 + points) & 1023;
+  const old = grids[at];
+  if (old !== undefined && old.nx === nx && old.ny === ny && old.s === s && old.points === points) return old;
+  const N = nx * ny;
+  const g = { nx, ny, s, points, x: new Float64Array(N), y: new Float64Array(N), id: points ? new Float64Array(N) : null };
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const k = j * nx + i;
+      if (points) [g.x[k], g.y[k], g.id[k]] = [hash(i, j, s) - 0.5, hash(i, j, s + 91) - 0.5, hash(i, j, s + 7)];
+      else {
+        const t = hash(i, j, s) * TAU;
+        g.x[k] = cos(t);
+        g.y[k] = sin(t);
+      }
+    }
+  }
+  grids[at] = g;
+  return g;
+}
+
 /** Smooth noise from -1 to 1 that repeats every nx by ny cells. */
 function noise(u, v, nx, ny, s) {
-  const [x, y] = [u * nx, v * ny];
-  const [i, j] = [floor(x), floor(y)];
-  const [a, b] = [x - i, y - j];
-  const [p, q] = [a * a * a * (a * (a * 6 - 15) + 10), b * b * b * (b * (b * 6 - 15) + 10)];
-  const g = (di, dj) => {
-    const t = hash(wrap(i + di, nx), wrap(j + dj, ny), s) * TAU;
-    return cos(t) * (a - di) + sin(t) * (b - dj);
-  };
-  return 1.5 * mix(mix(g(0, 0), g(1, 0), p), mix(g(0, 1), g(1, 1), p), q);
+  const x = u * nx;
+  const y = v * ny;
+  const i = floor(x);
+  const j = floor(y);
+  const a = x - i;
+  const b = y - j;
+  const p = a * a * a * (a * (a * 6 - 15) + 10);
+  const q = b * b * b * (b * (b * 6 - 15) + 10);
+  const { x: X, y: Y } = gridFor(nx, ny, s, 0);
+  const i0 = wrap(i, nx);
+  const i1 = i0 + 1 === nx ? 0 : i0 + 1;
+  const j0 = wrap(j, ny);
+  const up = j0 * nx;
+  const down = j0 + 1 === ny ? 0 : up + nx;
+  const low = mix(X[up + i0] * a + Y[up + i0] * b, X[up + i1] * (a - 1) + Y[up + i1] * b, p);
+  const high = mix(X[down + i0] * a + Y[down + i0] * (b - 1), X[down + i1] * (a - 1) + Y[down + i1] * (b - 1), p);
+  return 1.5 * mix(low, high, q);
 }
 function cloudy(u, v, nx, ny, octaves, s, keep = 0.5) {
   let sum = 0;
@@ -10498,19 +10674,25 @@ function cloudy(u, v, nx, ny, octaves, s, keep = 0.5) {
 /** Distance to the nearest and second nearest scattered points, and which cell won. */
 const cell = { near: 0, next: 0, id: 0 };
 function cells(u, v, n, m, s, wild = 1) {
-  const [x, y] = [u * n, v * m];
-  const [i, j] = [floor(x), floor(y)];
+  const x = u * n;
+  const y = v * m;
+  const i = floor(x);
+  const j = floor(y);
+  const g = gridFor(n, m, s, 1);
   let near = 9;
   let next = 9;
   let id = 0;
   for (let dj = -1; dj <= 1; dj++) {
     for (let di = -1; di <= 1; di++) {
-      const [ci, cj] = [wrap(i + di, n), wrap(j + dj, m)];
-      const px = i + di + 0.5 + (hash(ci, cj, s) - 0.5) * wild - x;
-      const py = j + dj + 0.5 + (hash(ci, cj, s + 91) - 0.5) * wild - y;
+      const k = wrap(j + dj, m) * n + wrap(i + di, n);
+      const px = i + di + 0.5 + g.x[k] * wild - x;
+      const py = j + dj + 0.5 + g.y[k] * wild - y;
       const d = px * px + py * py;
-      if (d < near) [next, near, id] = [near, d, hash(ci, cj, s + 7)];
-      else if (d < next) next = d;
+      if (d < near) {
+        next = near;
+        near = d;
+        id = g.id[k];
+      } else if (d < next) next = d;
     }
   }
   cell.near = sqrt(near);
@@ -10789,6 +10971,7 @@ function growPattern(name, size = 512) {
       high[i] = min(1, max(0, out.h));
     }
   }
+  grids.fill(undefined); // they can take tens of megabytes
   const soft = blur(high, size, max(2, size >> 6));
   const slope = p.deep * size * 0.5;
   for (let y = 0; y < size; y++) {
@@ -11160,7 +11343,7 @@ const $scatter_js = (() => {
 // each one stands, a tile at a time; the answers are read back so that only what the camera can
 // see is drawn, each at the detail its distance needs.
 
-const { heightCode } = $glsl_js;
+const { fillCode, heightCode } = $glsl_js;
 const { hash2 } = $land_js;
 const { PLANTS, PLANT_STRIDE, leafPicture } = $plants_js;
 
@@ -11170,7 +11353,7 @@ const VIEWS = 8; // directions each far-away tree is painted from
 const EACH = 8; // numbers for each thing standing somewhere
 
 /** Works out where things stand. All the spreads of a game share one program, because each takes long to get ready. */
-const PLACE = (shape, names) => `#version 300 es
+const createScatterText = (shape, names) => `#version 300 es
 precision highp float;
 precision highp int;
 uniform ivec2 uFrom, uAt;
@@ -11179,10 +11362,8 @@ uniform vec4 uRule; // least upright ground, metres kept from the road, snow lin
 uniform vec2 uSizes;
 uniform int uWhich; // which of the game's functions says how full a place is
 out vec4 color;
-${heightCode({ names: shape.names, depth: shape.depth, width: shape.width }, { surveys: shape.source.surveys, text: shape.source.text })}
-float fill_(vec2 p) {
-${names.map((n, i) => `  if (uWhich == ${i}) return f_${n}(p.x, p.y);\n`).join('')}  return 1.0;
-}
+${heightCode({ names: shape.names, depth: shape.depth, width: shape.width }, shape.source)}
+${fillCode(names, shape.source)}
 void main() {
   ivec2 c = ivec2(gl_FragCoord.xy) - uAt + uFrom;
   uint h = hash2_(c + ivec2(int(uSeed)));
@@ -11190,7 +11371,7 @@ void main() {
   vec2 p = (vec2(c) + 0.5 + (vec2(float(h & 0xffffu), float(h >> 16u)) / 65535.0 - 0.5) * 0.86) * uGap;
   float pick = float(g & 0xffffu) / 65535.0, other = float(g >> 16u) / 65535.0;
   color = vec4(0.0);
-  if (pick >= fill_(p)) return;
+  if (pick >= fill_(p, uWhich)) return;
   float near_ = abs(road_(p).x) - ${(shape.width / 2).toFixed(3)};
   if (near_ < uRule.y) return;
   float y = 0.0; vec2 slope = vec2(0.0); bool dry = true;
@@ -11220,7 +11401,7 @@ function createScatter(gl, kit, shape, { tier, linear }) {
   let leaves = null;
   let wheres = []; // the game's functions that say how full a place is, in the order they turned up
   const placing = () => `${id}/${wheres.length}`;
-  kit.define(placing(), [FULL, PLACE(shape, wheres)]);
+  kit.define(placing(), [FULL, createScatterText(shape, wheres)]);
 
   // --- meshes -------------------------------------------------------------------------------------
 
@@ -11272,7 +11453,7 @@ function createScatter(gl, kit, shape, { tier, linear }) {
     const where = s.where?.name.replace(/^f\$/, '') ?? null;
     if (where && !wheres.includes(where)) {
       wheres = [...wheres, where];
-      kit.define(placing(), [FULL, PLACE(shape, wheres)]);
+      kit.define(placing(), [FULL, createScatterText(shape, wheres)]);
     }
     return where;
   }
@@ -11637,7 +11818,7 @@ const FULL = `#version 300 es
 void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`;
 let serial = 0;
 
-return { createScatter };
+return { createScatterText, createScatter };
 })();
 const $render_js = (() => {
 // Draws a scene (see scene.js) in real time on a WebGL 2 canvas.
@@ -11767,7 +11948,7 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium', 
     let p = programs.get(name);
     if (!p) {
       let [v, f] = PROGRAMS[plain] ?? extra.get(plain);
-      if (name !== plain) f = f.replace('\n', '\n#define LAND 1\n');
+      f = f.replace('\n', `\n#define uTier ${level.tier}.0\n${name === plain ? '' : '#define LAND 1\n'}`);
       const id = gl.createProgram();
       for (const [type, text] of [[G.VERTEX_SHADER, v], [G.FRAGMENT_SHADER, f]]) {
         const s = gl.createShader(type);
@@ -11953,6 +12134,22 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium', 
 
   const layers = new Map();
   let sheets = null;
+  let ungrown = []; // patterns that have a layer, but nothing on it yet
+  let putOff = false; // whether they may stay so for now
+  function growOne() {
+    const S = level.texture;
+    const name = ungrown.pop();
+    const p = growPattern(name, S);
+    for (const [t, data] of [[sheets.color, p.color], [sheets.detail, p.detail]]) {
+      holding(t, G.TEXTURE_2D_ARRAY);
+      gl.texSubImage3D(G.TEXTURE_2D_ARRAY, 0, 0, 0, layers.get(name), S, S, 1, G.RGBA, G.UNSIGNED_BYTE, new Uint8Array(data.buffer));
+    }
+    if (ungrown.length) return;
+    for (const t of [sheets.color, sheets.detail]) {
+      holding(t, G.TEXTURE_2D_ARRAY);
+      gl.generateMipmap(G.TEXTURE_2D_ARRAY);
+    }
+  }
   function patternLayer(name) {
     if (layers.has(name)) return layers.get(name);
     layers.set(name, layers.size);
@@ -11962,13 +12159,6 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium', 
       sheets = null;
     }
     const S = level.texture;
-    const fill = (n, i) => {
-      const p = growPattern(n, S);
-      for (const [t, data] of [[sheets.color, p.color], [sheets.detail, p.detail]]) {
-        holding(t, G.TEXTURE_2D_ARRAY);
-        gl.texSubImage3D(G.TEXTURE_2D_ARRAY, 0, 0, 0, i, S, S, 1, G.RGBA, G.UNSIGNED_BYTE, new Uint8Array(data.buffer));
-      }
-    };
     if (!sheets) {
       const room = Math.max(8, Math.ceil(layers.size / 8) * 8);
       const o = { target: G.TEXTURE_2D_ARRAY, layers: room, wrap: G.REPEAT, levels: Math.log2(S) + 1 };
@@ -11979,12 +12169,9 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium', 
           gl.texParameterf(G.TEXTURE_2D_ARRAY, sharp.TEXTURE_MAX_ANISOTROPY_EXT, level.tier ? 8 : 4);
         }
       }
-      for (const [n, i] of layers) fill(n, i);
-    } else fill(name, layers.get(name));
-    for (const t of [sheets.color, sheets.detail]) {
-      holding(t, G.TEXTURE_2D_ARRAY);
-      gl.generateMipmap(G.TEXTURE_2D_ARRAY);
-    }
+      ungrown = [...layers.keys()];
+    } else ungrown.push(name);
+    if (!putOff) while (ungrown.length) growOne();
     return layers.get(name);
   }
   const looks = new Map();
@@ -12681,6 +12868,7 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium', 
   const kit = { define: (name, sources) => extra.set(name, sources), ready, use, set, bind, texture, triangle, target, holding, mark: (n) => (n === undefined ? unitNext : (unitNext = n)) };
 
   let shown = null; // the land in the last picture, or 'none'
+  let gathered = false;
   /**
    * Starts getting ready everything that a scene is drawn with, side by side, and says whether render() can draw it now
    * without holding up the page. Ask again a moment later when it can't.
@@ -12692,16 +12880,31 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium', 
     const lawn = grassPatch(scene);
     const need = [
       ...(vista ? [...vista.programs, ...(grove?.programs(scene.scatter) ?? []), 'land', 'landPrepass', 'surround', 'cloudShade'] : []),
-      ...(scene.water ? ['water'] : []), ...(lawn ? ['grass', 'grassPrepass'] : []), ...(scene.bodies.some((b) => b.material && look(b.material).glass) ? ['glass'] : []),
+      ...(scene.water ? ['water'] : []), ...(lawn ? ['grass', 'grassPrepass'] : []), ...(scene.bodies.some((b) => b.material && find(b.material).clear > 0) ? ['glass'] : []),
       'forward', 'prepass', 'shadow', 'dome', 'prefilter', 'sky', 'shade', 'shadeBlur', 'smooth', 'bloomDown', 'meter', 'bloomUp', ...(level.focus ? ['focus'] : []), 'develop',
     ];
     const waiting = need.filter((name) => !done(name));
     for (const name of ['puffs', 'rain', 'bolt', 'glass', 'water']) begin(name); // these may turn up at any moment
+    // Meshes, and the patterns of every surface, one each time so that the page stays alive.
+    if (shown === null && !gathered) {
+      gathered = putOff = true;
+      gather({ ...scene, bodies: scene.bodies.filter((b) => b !== landBody) }, [0, 0, 0]);
+      was = new Map();
+      if (landBody) for (const name of landLooks()) if (name) look(name);
+      if (grove) patternLayer('rock');
+      if (scene.water) patternLayer('snow');
+      putOff = false;
+    }
+    if (ungrown.length) {
+      growOne();
+      return false;
+    }
     return waiting.length === 0;
   }
 
   function render(whole, { eye: eyeAt, target: aimAt }, seconds = 1 / 60) {
     if (gl.isContextLost()) return;
+    while (ungrown.length) growOne();
     const [scene, eye, aim] = settle(whole, eyeAt, aimAt);
     shown = vista ?? 'none';
     const [cw, ch] = [canvas.width, canvas.height];
@@ -12847,7 +13050,8 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium', 
         set('uFacing', [0, 0, 0]);
       });
     }
-    const lawn = ready('grass') && ready('grassPrepass') && grassPatch(scene);
+    let lawn = grassPatch(scene);
+    if (lawn && ![ready('grass'), ready('grassPrepass')].every(Boolean)) lawn = null;
     if (lawn) {
       gl.disable(G.CULL_FACE);
       use('grassPrepass');
@@ -12896,7 +13100,6 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium', 
       set('uShadowSize', [...reach, deep]);
       set('uShadowTexel', 1 / shadows.size);
       set('uFrame', frame % 64);
-      set('uTier', level.tier);
       bind('uEnv', env);
       bind('uDiffuseSky', soft);
       set('uEnvLevels', ENV_LEVELS);
@@ -13035,7 +13238,7 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium', 
     bind('uFrom', from.t);
     bind('uBefore', meter[1 - ago]);
     set('uStep', 1 - Math.exp(-dt * 2.2));
-    set('uHasBefore', before ? 1 : 0);
+    set('uHasBefore', before && frame > 12 ? 1 : 0); // the first pictures aren't worth getting used to
     triangle();
     gl.enable(G.BLEND);
     gl.blendFunc(G.SRC_ALPHA, G.ONE_MINUS_SRC_ALPHA);
@@ -13098,10 +13301,10 @@ function createRenderer(canvas, { find, models = new Map(), quality = 'medium', 
     set('uTime', scene.time);
     set('uTimeBefore', before ? timeBefore : scene.time);
   }
+  const landLooks = () => [landBody.material, landBody.extra.steep, landBody.extra.high, landBody.shape.route && 'asphalt', landBody.shape.route && 'gravel'];
   function landUniforms(scene) {
-    const { shape, material, color, extra: more } = landBody;
-    const kinds = [material, more.steep, more.high, shape.route && 'asphalt', shape.route && 'gravel'];
-    const list = kinds.map((name) => (name ? look(name) : null));
+    const { shape, color, extra: more } = landBody;
+    const list = landLooks().map((name) => (name ? look(name) : null));
     vista.share();
     vista.shareSlopes();
     surfaces();
@@ -15125,20 +15328,32 @@ function playGame(home, program, { models, loadFile, connect, seed, quality, qui
   function openRenderer(name) {
     // A canvas can only ever have one drawing context, so a new quality needs a new canvas.
     const fresh = canvas.cloneNode();
-    canvas.replaceWith(fresh);
-    canvas = fresh;
-    renderer?.gl.getExtension('WEBGL_lose_context')?.loseContext();
-    renderer = createRenderer(canvas, { find, models, quality: name, patient: true });
-    seen = false;
-    canvas.addEventListener('webglcontextlost', (e) => {
+    const other = { canvas: fresh, renderer: createRenderer(fresh, { find, models, quality: name, patient: true }) };
+    fresh.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
-      setTimeout(() => !stopped && canvas.isConnected && openRenderer(pickQuality()), 400);
+      setTimeout(() => !stopped && canvas === fresh && fresh.isConnected && openRenderer(pickQuality()), 400);
     });
+    // The old picture goes on until the new one is ready to take over.
+    if (next) forget(next.renderer);
+    next = null;
+    if (seen && !renderer.gl.isContextLost()) next = other;
+    else {
+      seen = false;
+      changeTo(other);
+    }
+  }
+  let next = null;
+  const forget = (r) => r?.gl.getExtension('WEBGL_lose_context')?.loseContext();
+  function changeTo(other) {
+    const old = renderer;
+    canvas.replaceWith(other.canvas);
+    ({ canvas, renderer } = other);
+    forget(old);
     pace = { sum: 0, n: 0, calm: 0, first: 30 };
   }
   let pace = { sum: 0, n: 0, calm: 0, first: 30 };
   function keepPace(ms) {
-    if (settings.quality !== 'auto' || document.hidden) return;
+    if (settings.quality !== 'auto' || document.hidden || next) return;
     if (pace.first-- > 0) return; // the first pictures are slow on any device
     pace.sum += Math.min(200, ms);
     if (++pace.n < 45) return;
@@ -15503,6 +15718,11 @@ function playGame(home, program, { models, loadFile, connect, seed, quality, qui
     const sharp = Math.min(devicePixelRatio || 1, solid ? (touch ? 1.6 : 1.5) : 2);
     const [w, h] = [Math.round(root.clientWidth * sharp), Math.round(root.clientHeight * sharp)];
     if (!w || !h) return;
+    if (next?.renderer.gl.isContextLost()) next = null;
+    if (next?.renderer.prepare(now ??= sim.scene(me))) {
+      changeTo(next);
+      next = null;
+    }
     if (canvas.width !== w || canvas.height !== h) [canvas.width, canvas.height] = [w, h];
     if (!solid) {
       sim.draw(createSurface(canvas.getContext('2d'), w, h), me);
@@ -15774,7 +15994,8 @@ function playGame(home, program, { models, loadFile, connect, seed, quality, qui
       removeEventListener('keyup', keyUp);
       removeEventListener('blur', letGo);
       document.removeEventListener('visibilitychange', onHide);
-      renderer?.gl.getExtension('WEBGL_lose_context')?.loseContext();
+      forget(next?.renderer);
+      forget(renderer);
       root.remove();
     },
   };
@@ -15845,7 +16066,7 @@ C["$SLAM"] = (22);
 C["$ENDLESS"] = (30);
 C["$LAP"] = (816.1139);
 C["$EAST"] = (4500);
-const LAND = { surveys: [], text: [M.constant("EAST", C["$EAST"])].join("\n") + "\nfloat f_round_(float l_z) { return (mod(((-l_z) / 1800.0), 1.0) * 3.0); }\nfloat f_snowy(float l_x, float l_z) { return ((l_x > c_EAST) ? ease_(clamp((max((1.100000023841858 - f_round_(l_z)), (f_round_(l_z) - 2.9000000953674316)) * 5.0), 0.0, 1.0)) : ease_(clamp((((l_z + 3330.0) / 300.0) + 0.5), 0.0, 1.0))); }\nfloat f_over(float l_x) { return ((l_x > c_EAST) ? (l_x - 9000.0) : l_x); }\nfloat f_middle(float l_z) { return (5.0 * noise_((l_z / 320.0), 1.2999999523162842)); }\nfloat f_alps(float l_x, float l_z) { float l_d = max(0.0, ((abs((f_over(l_x) - f_middle(l_z))) - 56.0) - (24.0 * noise_((l_x / 160.0), (l_z / 160.0), 6.099999904632568)))); float l_rise = ease_(clamp((l_d / 1500.0), 0.0, 1.0)); float l_crest = (((0.6000000238418579 * ridges_((l_x / 1500.0), (l_z / 1500.0))) + (0.3400000035762787 * ridges_(((l_x / 640.0) + 4.0), (l_z / 640.0)))) + 0.10000000149011612); return ((((-9.0) + (15.0 * ease_(clamp((l_d / 90.0), 0.0, 1.0)))) + (0.09000000357627869 * l_d)) + (l_rise * (190.0 + (1250.0 * l_crest)))); }\nfloat f_autumn(float l_x, float l_z) { return ((l_x > c_EAST) ? (ease_(clamp((min((f_round_(l_z) - 1.899999976158142), (3.0999999046325684 - f_round_(l_z))) * 5.0), 0.0, 1.0)) * (1.0 - f_snowy(l_x, l_z))) : ease_(clamp(((((-6700.0) - l_z) / 300.0) + 0.5), 0.0, 1.0))); }\nfloat f_stacks(float l_x, float l_z) { float l_off = abs((f_over(l_x) - f_middle(l_z))); float l_clear_ = ease_(clamp(((l_off - 40.0) / 22.0), 0.0, 1.0)); float l_near = (noise_((l_x / 96.0), (l_z / 96.0), 4.699999809265137) + (0.2199999988079071 * noise_((l_x / 30.0), (l_z / 30.0), 2.0))); float l_far_ = noise_((l_x / 230.0), (l_z / 230.0), 8.800000190734863); float l_one = (clamp(((l_near - 0.27000001072883606) * 9.0), 0.0, 1.0) * ((44.0 + (40.0 * noise_((l_x / 210.0), (l_z / 210.0), 6.0))) + (14.0 * noise_((l_x / 26.0), (l_z / 26.0))))); float l_two = ((clamp(((l_far_ - 0.30000001192092896) * 9.0), 0.0, 1.0) * ((110.0 + (90.0 * noise_((l_x / 400.0), (l_z / 400.0), 3.0))) + (24.0 * noise_((l_x / 60.0), (l_z / 60.0))))) * ease_(clamp(((l_off - 130.0) / 160.0), 0.0, 1.0))); return ((-24.0) + (l_clear_ * ((max(l_one, l_two) * 1.25) + (9.0 * noise_((l_x / 120.0), (l_z / 120.0)))))); }\nfloat f_temple(float l_x, float l_z) { float l_d = max(0.0, ((abs((f_over(l_x) - f_middle(l_z))) - 54.0) - (24.0 * noise_((l_x / 190.0), (l_z / 190.0), 3.0999999046325684)))); float l_rise = ease_(clamp((l_d / 900.0), 0.0, 1.0)); float l_hill = ((0.5 + (0.5 * noise_((l_x / 330.0), (l_z / 330.0), 5.199999809265137))) + (0.5 * ridges_((l_x / 760.0), (l_z / 760.0)))); float l_e = ((f_over(l_x) + 1350.0) / 1.0); float l_n = ((l_z + 14700.0) / 1.0); float l_cone_ = pow(clamp((1.0 - (sqrt(((l_e * l_e) + (l_n * l_n))) / 3400.0)), 0.0, 1.0), 1.75); return (((((-8.0) + (13.0 * ease_(clamp((l_d / 80.0), 0.0, 1.0)))) + (0.05000000074505806 * l_d)) + ((l_rise * l_hill) * 210.0)) + ((ease_(clamp(((l_d - 20.0) / 1350.0), 0.0, 1.0)) * l_cone_) * 2050.0)); }\nfloat f_hills(float l_x, float l_z) { return (((f_snowy(l_x, l_z) * f_alps(l_x, l_z)) + (((1.0 - f_snowy(l_x, l_z)) * (1.0 - f_autumn(l_x, l_z))) * f_stacks(l_x, l_z))) + (f_autumn(l_x, l_z) * f_temple(l_x, l_z))); }\nfloat f_pines(float l_x, float l_z) { return (clamp(((noise_((l_x / 150.0), (l_z / 150.0), 2.0) + 0.25) * 2.4000000953674316), 0.0, 0.8999999761581421) * f_snowy(l_x, l_z)); }\nfloat f_jungle(float l_x, float l_z) { return ((0.75 * (1.0 - f_snowy(l_x, l_z))) * (1.0 - f_autumn(l_x, l_z))); }\nfloat f_maples(float l_x, float l_z) { return (clamp(((noise_((l_x / 120.0), (l_z / 120.0), 3.0) + 0.41999998688697815) * 2.0), 0.0, 0.800000011920929) * f_autumn(l_x, l_z)); }\nfloat f_golden(float l_x, float l_z) { return (clamp(((noise_((l_x / 90.0), (l_z / 90.0), 11.0) + 0.05000000074505806) * 1.600000023841858), 0.0, 0.6000000238418579) * f_autumn(l_x, l_z)); }\nfloat f_dark(float l_x, float l_z) { return (clamp(((noise_((l_x / 170.0), (l_z / 170.0), 8.0) - 0.10000000149011612) * 2.4000000953674316), 0.0, 0.699999988079071) * f_autumn(l_x, l_z)); }\nfloat f_meadow(float l_x, float l_z) { return ((0.550000011920929 + (0.4000000059604645 * noise_((l_x / 40.0), (l_z / 40.0)))) * max(f_snowy(l_x, l_z), f_autumn(l_x, l_z))); }\nfloat f_boulders(float l_x, float l_z) { return (0.1599999964237213 + (0.30000001192092896 * noise_((l_x / 50.0), (l_z / 50.0), 9.0))); }" };
+const LAND = { surveys: [], sites: {"round_":0,"snowy":0,"over":0,"middle":1,"alps":4,"autumn":0,"stacks":9,"temple":4,"hills":17,"pines":1,"jungle":0,"maples":1,"golden":1,"dark":1,"meadow":1,"boulders":1}, text: [M.constant("EAST", C["$EAST"])].join("\n") + "\nfloat f_round_(float l_z) { return (mod(((-l_z) / 1800.0), 1.0) * 3.0); }\nfloat f_snowy(float l_x, float l_z) { return ((l_x > c_EAST) ? ease_(clamp((max((1.100000023841858 - f_round_(l_z)), (f_round_(l_z) - 2.9000000953674316)) * 5.0), 0.0, 1.0)) : ease_(clamp((((l_z + 3330.0) / 300.0) + 0.5), 0.0, 1.0))); }\nfloat f_over(float l_x) { return ((l_x > c_EAST) ? (l_x - 9000.0) : l_x); }\nfloat f_middle(float l_z) { return (5.0 * noise_((l_z / 320.0), 1.2999999523162842)); }\nfloat f_alps(float l_x, float l_z) { float l_d = max(0.0, ((abs((f_over(l_x) - f_middle(l_z))) - 56.0) - (24.0 * noise_((l_x / 160.0), (l_z / 160.0), 6.099999904632568)))); float l_rise = ease_(clamp((l_d / 1500.0), 0.0, 1.0)); float l_crest = (((0.6000000238418579 * ridges_((l_x / 1500.0), (l_z / 1500.0))) + (0.3400000035762787 * ridges_(((l_x / 640.0) + 4.0), (l_z / 640.0)))) + 0.10000000149011612); return ((((-9.0) + (15.0 * ease_(clamp((l_d / 90.0), 0.0, 1.0)))) + (0.09000000357627869 * l_d)) + (l_rise * (190.0 + (1250.0 * l_crest)))); }\nfloat f_autumn(float l_x, float l_z) { return ((l_x > c_EAST) ? (ease_(clamp((min((f_round_(l_z) - 1.899999976158142), (3.0999999046325684 - f_round_(l_z))) * 5.0), 0.0, 1.0)) * (1.0 - f_snowy(l_x, l_z))) : ease_(clamp(((((-6700.0) - l_z) / 300.0) + 0.5), 0.0, 1.0))); }\nfloat f_stacks(float l_x, float l_z) { float l_off = abs((f_over(l_x) - f_middle(l_z))); float l_clear_ = ease_(clamp(((l_off - 40.0) / 22.0), 0.0, 1.0)); float l_near = (noise_((l_x / 96.0), (l_z / 96.0), 4.699999809265137) + (0.2199999988079071 * noise_((l_x / 30.0), (l_z / 30.0), 2.0))); float l_far_ = noise_((l_x / 230.0), (l_z / 230.0), 8.800000190734863); float l_one = (clamp(((l_near - 0.27000001072883606) * 9.0), 0.0, 1.0) * ((44.0 + (40.0 * noise_((l_x / 210.0), (l_z / 210.0), 6.0))) + (14.0 * noise_((l_x / 26.0), (l_z / 26.0))))); float l_two = ((clamp(((l_far_ - 0.30000001192092896) * 9.0), 0.0, 1.0) * ((110.0 + (90.0 * noise_((l_x / 400.0), (l_z / 400.0), 3.0))) + (24.0 * noise_((l_x / 60.0), (l_z / 60.0))))) * ease_(clamp(((l_off - 130.0) / 160.0), 0.0, 1.0))); return ((-24.0) + (l_clear_ * ((max(l_one, l_two) * 1.25) + (9.0 * noise_((l_x / 120.0), (l_z / 120.0)))))); }\nfloat f_temple(float l_x, float l_z) { float l_d = max(0.0, ((abs((f_over(l_x) - f_middle(l_z))) - 54.0) - (24.0 * noise_((l_x / 190.0), (l_z / 190.0), 3.0999999046325684)))); float l_rise = ease_(clamp((l_d / 900.0), 0.0, 1.0)); float l_hill = ((0.5 + (0.5 * noise_((l_x / 330.0), (l_z / 330.0), 5.199999809265137))) + (0.5 * ridges_((l_x / 760.0), (l_z / 760.0)))); float l_e = ((f_over(l_x) + 1350.0) / 1.0); float l_n = ((l_z + 14700.0) / 1.0); float l_cone_ = pow(clamp((1.0 - (sqrt(((l_e * l_e) + (l_n * l_n))) / 3400.0)), 0.0, 1.0), 1.75); return (((((-8.0) + (13.0 * ease_(clamp((l_d / 80.0), 0.0, 1.0)))) + (0.05000000074505806 * l_d)) + ((l_rise * l_hill) * 210.0)) + ((ease_(clamp(((l_d - 20.0) / 1350.0), 0.0, 1.0)) * l_cone_) * 2050.0)); }\nfloat f_hills(float l_x, float l_z) { return (((f_snowy(l_x, l_z) * f_alps(l_x, l_z)) + (((1.0 - f_snowy(l_x, l_z)) * (1.0 - f_autumn(l_x, l_z))) * f_stacks(l_x, l_z))) + (f_autumn(l_x, l_z) * f_temple(l_x, l_z))); }\nfloat f_pines(float l_x, float l_z) { return (clamp(((noise_((l_x / 150.0), (l_z / 150.0), 2.0) + 0.25) * 2.4000000953674316), 0.0, 0.8999999761581421) * f_snowy(l_x, l_z)); }\nfloat f_jungle(float l_x, float l_z) { return ((0.75 * (1.0 - f_snowy(l_x, l_z))) * (1.0 - f_autumn(l_x, l_z))); }\nfloat f_maples(float l_x, float l_z) { return (clamp(((noise_((l_x / 120.0), (l_z / 120.0), 3.0) + 0.41999998688697815) * 2.0), 0.0, 0.800000011920929) * f_autumn(l_x, l_z)); }\nfloat f_golden(float l_x, float l_z) { return (clamp(((noise_((l_x / 90.0), (l_z / 90.0), 11.0) + 0.05000000074505806) * 1.600000023841858), 0.0, 0.6000000238418579) * f_autumn(l_x, l_z)); }\nfloat f_dark(float l_x, float l_z) { return (clamp(((noise_((l_x / 170.0), (l_z / 170.0), 8.0) - 0.10000000149011612) * 2.4000000953674316), 0.0, 0.699999988079071) * f_autumn(l_x, l_z)); }\nfloat f_meadow(float l_x, float l_z) { return ((0.550000011920929 + (0.4000000059604645 * noise_((l_x / 40.0), (l_z / 40.0)))) * max(f_snowy(l_x, l_z), f_autumn(l_x, l_z))); }\nfloat f_boulders(float l_x, float l_z) { return (0.1599999964237213 + (0.30000001192092896 * noise_((l_x / 50.0), (l_z / 50.0), 9.0))); }\n\n\n\nfloat a_middle(float l_z, int at) { return (5.0 * ask_((l_z / 320.0), 1.2999999523162842, at + 0)); }\nfloat u_middle(float l_z, int at) { return (5.0 * nOut[at + 0]); }\nfloat a_alps(float l_x, float l_z, int at) { float l_d = max(0.0, ((abs((f_over(l_x) - a_middle(l_z, at + 0))) - 56.0) - (24.0 * ask_((l_x / 160.0), (l_z / 160.0), 6.099999904632568, at + 1)))); float l_rise = ease_(clamp((l_d / 1500.0), 0.0, 1.0)); float l_crest = (((0.6000000238418579 * ask_((l_x / 1500.0), (l_z / 1500.0), at + 2)) + (0.3400000035762787 * ask_(((l_x / 640.0) + 4.0), (l_z / 640.0), at + 3))) + 0.10000000149011612); return ((((-9.0) + (15.0 * ease_(clamp((l_d / 90.0), 0.0, 1.0)))) + (0.09000000357627869 * l_d)) + (l_rise * (190.0 + (1250.0 * l_crest)))); }\nfloat u_alps(float l_x, float l_z, int at) { float l_d = max(0.0, ((abs((f_over(l_x) - u_middle(l_z, at + 0))) - 56.0) - (24.0 * nOut[at + 1]))); float l_rise = ease_(clamp((l_d / 1500.0), 0.0, 1.0)); float l_crest = (((0.6000000238418579 * ridge_(nOut[at + 2])) + (0.3400000035762787 * ridge_(nOut[at + 3]))) + 0.10000000149011612); return ((((-9.0) + (15.0 * ease_(clamp((l_d / 90.0), 0.0, 1.0)))) + (0.09000000357627869 * l_d)) + (l_rise * (190.0 + (1250.0 * l_crest)))); }\n\nfloat a_stacks(float l_x, float l_z, int at) { float l_off = abs((f_over(l_x) - a_middle(l_z, at + 0))); float l_clear_ = ease_(clamp(((l_off - 40.0) / 22.0), 0.0, 1.0)); float l_near = (ask_((l_x / 96.0), (l_z / 96.0), 4.699999809265137, at + 1) + (0.2199999988079071 * ask_((l_x / 30.0), (l_z / 30.0), 2.0, at + 2))); float l_far_ = ask_((l_x / 230.0), (l_z / 230.0), 8.800000190734863, at + 3); float l_one = (clamp(((l_near - 0.27000001072883606) * 9.0), 0.0, 1.0) * ((44.0 + (40.0 * ask_((l_x / 210.0), (l_z / 210.0), 6.0, at + 4))) + (14.0 * ask_((l_x / 26.0), (l_z / 26.0), at + 5)))); float l_two = ((clamp(((l_far_ - 0.30000001192092896) * 9.0), 0.0, 1.0) * ((110.0 + (90.0 * ask_((l_x / 400.0), (l_z / 400.0), 3.0, at + 6))) + (24.0 * ask_((l_x / 60.0), (l_z / 60.0), at + 7)))) * ease_(clamp(((l_off - 130.0) / 160.0), 0.0, 1.0))); return ((-24.0) + (l_clear_ * ((max(l_one, l_two) * 1.25) + (9.0 * ask_((l_x / 120.0), (l_z / 120.0), at + 8))))); }\nfloat u_stacks(float l_x, float l_z, int at) { float l_off = abs((f_over(l_x) - u_middle(l_z, at + 0))); float l_clear_ = ease_(clamp(((l_off - 40.0) / 22.0), 0.0, 1.0)); float l_near = (nOut[at + 1] + (0.2199999988079071 * nOut[at + 2])); float l_far_ = nOut[at + 3]; float l_one = (clamp(((l_near - 0.27000001072883606) * 9.0), 0.0, 1.0) * ((44.0 + (40.0 * nOut[at + 4])) + (14.0 * nOut[at + 5]))); float l_two = ((clamp(((l_far_ - 0.30000001192092896) * 9.0), 0.0, 1.0) * ((110.0 + (90.0 * nOut[at + 6])) + (24.0 * nOut[at + 7]))) * ease_(clamp(((l_off - 130.0) / 160.0), 0.0, 1.0))); return ((-24.0) + (l_clear_ * ((max(l_one, l_two) * 1.25) + (9.0 * nOut[at + 8])))); }\nfloat a_temple(float l_x, float l_z, int at) { float l_d = max(0.0, ((abs((f_over(l_x) - a_middle(l_z, at + 0))) - 54.0) - (24.0 * ask_((l_x / 190.0), (l_z / 190.0), 3.0999999046325684, at + 1)))); float l_rise = ease_(clamp((l_d / 900.0), 0.0, 1.0)); float l_hill = ((0.5 + (0.5 * ask_((l_x / 330.0), (l_z / 330.0), 5.199999809265137, at + 2))) + (0.5 * ask_((l_x / 760.0), (l_z / 760.0), at + 3))); float l_e = ((f_over(l_x) + 1350.0) / 1.0); float l_n = ((l_z + 14700.0) / 1.0); float l_cone_ = pow(clamp((1.0 - (sqrt(((l_e * l_e) + (l_n * l_n))) / 3400.0)), 0.0, 1.0), 1.75); return (((((-8.0) + (13.0 * ease_(clamp((l_d / 80.0), 0.0, 1.0)))) + (0.05000000074505806 * l_d)) + ((l_rise * l_hill) * 210.0)) + ((ease_(clamp(((l_d - 20.0) / 1350.0), 0.0, 1.0)) * l_cone_) * 2050.0)); }\nfloat u_temple(float l_x, float l_z, int at) { float l_d = max(0.0, ((abs((f_over(l_x) - u_middle(l_z, at + 0))) - 54.0) - (24.0 * nOut[at + 1]))); float l_rise = ease_(clamp((l_d / 900.0), 0.0, 1.0)); float l_hill = ((0.5 + (0.5 * nOut[at + 2])) + (0.5 * ridge_(nOut[at + 3]))); float l_e = ((f_over(l_x) + 1350.0) / 1.0); float l_n = ((l_z + 14700.0) / 1.0); float l_cone_ = pow(clamp((1.0 - (sqrt(((l_e * l_e) + (l_n * l_n))) / 3400.0)), 0.0, 1.0), 1.75); return (((((-8.0) + (13.0 * ease_(clamp((l_d / 80.0), 0.0, 1.0)))) + (0.05000000074505806 * l_d)) + ((l_rise * l_hill) * 210.0)) + ((ease_(clamp(((l_d - 20.0) / 1350.0), 0.0, 1.0)) * l_cone_) * 2050.0)); }\nfloat a_hills(float l_x, float l_z, int at) { return (((f_snowy(l_x, l_z) * a_alps(l_x, l_z, at + 0)) + (((1.0 - f_snowy(l_x, l_z)) * (1.0 - f_autumn(l_x, l_z))) * a_stacks(l_x, l_z, at + 4))) + (f_autumn(l_x, l_z) * a_temple(l_x, l_z, at + 13))); }\nfloat u_hills(float l_x, float l_z, int at) { return (((f_snowy(l_x, l_z) * u_alps(l_x, l_z, at + 0)) + (((1.0 - f_snowy(l_x, l_z)) * (1.0 - f_autumn(l_x, l_z))) * u_stacks(l_x, l_z, at + 4))) + (f_autumn(l_x, l_z) * u_temple(l_x, l_z, at + 13))); }\nfloat a_pines(float l_x, float l_z, int at) { return (clamp(((ask_((l_x / 150.0), (l_z / 150.0), 2.0, at + 0) + 0.25) * 2.4000000953674316), 0.0, 0.8999999761581421) * f_snowy(l_x, l_z)); }\nfloat u_pines(float l_x, float l_z, int at) { return (clamp(((nOut[at + 0] + 0.25) * 2.4000000953674316), 0.0, 0.8999999761581421) * f_snowy(l_x, l_z)); }\n\nfloat a_maples(float l_x, float l_z, int at) { return (clamp(((ask_((l_x / 120.0), (l_z / 120.0), 3.0, at + 0) + 0.41999998688697815) * 2.0), 0.0, 0.800000011920929) * f_autumn(l_x, l_z)); }\nfloat u_maples(float l_x, float l_z, int at) { return (clamp(((nOut[at + 0] + 0.41999998688697815) * 2.0), 0.0, 0.800000011920929) * f_autumn(l_x, l_z)); }\nfloat a_golden(float l_x, float l_z, int at) { return (clamp(((ask_((l_x / 90.0), (l_z / 90.0), 11.0, at + 0) + 0.05000000074505806) * 1.600000023841858), 0.0, 0.6000000238418579) * f_autumn(l_x, l_z)); }\nfloat u_golden(float l_x, float l_z, int at) { return (clamp(((nOut[at + 0] + 0.05000000074505806) * 1.600000023841858), 0.0, 0.6000000238418579) * f_autumn(l_x, l_z)); }\nfloat a_dark(float l_x, float l_z, int at) { return (clamp(((ask_((l_x / 170.0), (l_z / 170.0), 8.0, at + 0) - 0.10000000149011612) * 2.4000000953674316), 0.0, 0.699999988079071) * f_autumn(l_x, l_z)); }\nfloat u_dark(float l_x, float l_z, int at) { return (clamp(((nOut[at + 0] - 0.10000000149011612) * 2.4000000953674316), 0.0, 0.699999988079071) * f_autumn(l_x, l_z)); }\nfloat a_meadow(float l_x, float l_z, int at) { return ((0.550000011920929 + (0.4000000059604645 * ask_((l_x / 40.0), (l_z / 40.0), at + 0))) * max(f_snowy(l_x, l_z), f_autumn(l_x, l_z))); }\nfloat u_meadow(float l_x, float l_z, int at) { return ((0.550000011920929 + (0.4000000059604645 * nOut[at + 0])) * max(f_snowy(l_x, l_z), f_autumn(l_x, l_z))); }\nfloat a_boulders(float l_x, float l_z, int at) { return (0.1599999964237213 + (0.30000001192092896 * ask_((l_x / 50.0), (l_z / 50.0), 9.0, at + 0))); }\nfloat u_boulders(float l_x, float l_z, int at) { return (0.1599999964237213 + (0.30000001192092896 * nOut[at + 0])); }" };
 function f$over(l$x) { return ((l$x > C["$EAST"]) ? (l$x - (9000)) : l$x); }
 function f$round_(l$z) { return (M.mod(((-l$z) / (1800)), (1)) * (3)); }
 function f$snowy(l$x, l$z) { return ((l$x > C["$EAST"]) ? M.ease(M.clamp((M.max(((1.1) - f$round_(l$z)), (f$round_(l$z) - (2.9))) * (5)), (0), (1))) : M.ease(M.clamp((((l$z + (3330)) / (300)) + (0.5)), (0), (1)))); }
